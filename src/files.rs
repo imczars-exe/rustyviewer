@@ -177,9 +177,46 @@ pub const ESPANOL: Textos = Textos {
     no_guarda: "No se pudo guardar el recorte.",
 };
 
-/// "es", "es-419"… es español; cualquier otro código, inglés.
+pub const COREANO: Textos = Textos {
+    archivos: "파일",
+    vacia: "사진 또는 동영상이 없습니다",
+    de: "/",
+    arrastra: "사진이나 동영상을 여기에 놓으세요",
+    no_abre: "Windows에서 열 수 없는 파일:",
+    info: "정보",
+    nombre: "파일 이름",
+    fecha: "수정한 날짜",
+    medidas: "크기(픽셀)",
+    peso: "파일 크기",
+    carpeta: "폴더",
+    copiar: "경로 복사",
+    ubicacion: "파일 위치 열기",
+    eliminar: "이 파일을 휴지통으로 이동하시겠습니까?",
+    recorte: "자르기",
+    guardar: "사본 저장",
+    cancelar: "취소",
+    libre: "자유형",
+    original: "원본",
+    cuadrado: "정사각형",
+    no_guarda: "자른 사본을 저장할 수 없습니다.",
+};
+
+/// El idioma principal decide la traducción; los demás usan inglés.
 pub fn textos(codigo: &str) -> &'static Textos {
-    if codigo.split(['-', '_']).next().is_some_and(|c| c.eq_ignore_ascii_case("es")) { &ESPANOL } else { &INGLES }
+    match codigo.split(['-', '_']).next() {
+        Some(c) if c.eq_ignore_ascii_case("es") => &ESPANOL,
+        Some(c) if c.eq_ignore_ascii_case("ko") => &COREANO,
+        _ => &INGLES,
+    }
+}
+
+/// Identificador de idioma primario de Windows, sin la subregión.
+fn textos_windows(idioma: u16) -> &'static Textos {
+    match idioma & 0x3FF {
+        0x0A => &ESPANOL,
+        0x12 => &COREANO,
+        _ => &INGLES,
+    }
 }
 
 /// Sin apariencia de rustyfiles: el `--lang` del lanzamiento o, si es "system", el de Windows.
@@ -187,9 +224,8 @@ pub fn idioma_inicial(args: impl Iterator<Item = OsString>) -> &'static Textos {
     let pedido = args.skip_while(|a| a != "--lang").nth(1).and_then(|a| a.into_string().ok());
     match pedido.as_deref() {
         Some(c) if c != "system" => textos(c),
-        // SAFETY: consulta sin parámetros. 0x0A es el identificador del español.
-        _ if unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x0A => &ESPANOL,
-        _ => &INGLES,
+        // SAFETY: consulta sin parámetros.
+        _ => textos_windows(unsafe { GetUserDefaultUILanguage() }),
     }
 }
 
@@ -401,6 +437,26 @@ mod tests {
         assert_eq!((de(&["--lang", "es-419"]), de(&["--lang", "tr", "a.png"])), ("de", "of"));
         let a = Aspecto::de_json(r#"{"version":1,"language":"es","colors":{}}"#).unwrap();
         assert_eq!(a.textos.map(|t| t.archivos), Some("Archivos"));
+    }
+
+    #[test]
+    fn idioma_coreano() {
+        for codigo in ["ko", "ko-KR", "KO_kr", "kO-kR"] {
+            let t = textos(codigo);
+            assert_eq!(
+                (t.archivos, t.vacia, t.de, t.arrastra, t.no_abre),
+                ("파일", "사진 또는 동영상이 없습니다", "/", "사진이나 동영상을 여기에 놓으세요", "Windows에서 열 수 없는 파일:")
+            );
+        }
+        assert_eq!(textos_windows(0x0412).archivos, "파일");
+        assert_eq!(textos_windows(0x0c0a).archivos, "Archivos");
+        assert_eq!(textos_windows(0x0409).archivos, "Files");
+        assert_eq!(textos("kok-IN").archivos, "Files");
+        assert_eq!(idioma_inicial(["--lang", "ko-KR"].map(OsString::from).into_iter()).archivos, "파일");
+        let a = Aspecto::de_json(r#"{"version":1,"language":"ko-KR","colors":{}}"#).unwrap();
+        assert_eq!(a.textos.map(|t| t.archivos), Some("파일"));
+        let a = Aspecto::de_json(r#"{"version":1,"language":"system","colors":{}}"#).unwrap();
+        assert!(a.textos.is_none());
     }
 
     #[test]
