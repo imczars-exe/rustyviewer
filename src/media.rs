@@ -24,12 +24,70 @@ use windows_core::implement;
 const MAX_GIF: usize = 256 << 20;
 
 pub struct Foto {
-    /// Cuadros y su duración en ms (una foto normal tiene uno).
+    /// Cuadros y su duración en ms (una foto normal tiene uno; WebP animado, solo el actual).
     pub cuadros: Vec<(ID2D1Bitmap1, u32)>,
     pub ancho: u32,
     pub alto: u32,
     /// Giro que indica la cámara (EXIF).
     pub giro: f32,
+    animacion: Option<Animacion>,
+}
+
+impl Foto {
+    pub fn animada(&self) -> bool {
+        self.cuadros.len() > 1 || self.animacion.is_some()
+    }
+
+    /// Pasa al cuadro siguiente y devuelve cuánto dura; `None` si ya no se puede seguir.
+    pub fn avanzar(&mut self, gfx: &Gfx, cuadro: &mut usize) -> Option<u32> {
+        if let Some(a) = &mut self.animacion {
+            let (ancho, alto, bgra, ms) = a.siguiente(gfx.lado_maximo()).ok()?;
+            self.cuadros[0] = (gfx.bitmap(ancho, alto, &bgra).ok()?, ms);
+        } else {
+            *cuadro = (*cuadro + 1) % self.cuadros.len();
+        }
+        Some(self.cuadros[*cuadro].1)
+    }
+}
+
+/// Los navegadores tratan las esperas casi nulas como 100 ms.
+fn espera(ms: u32) -> u32 {
+    if ms <= 10 { 100 } else { ms }
+}
+
+/// WebP animado: se decodifica cuadro a cuadro, desde una copia en memoria para no retener el archivo.
+// shortcut: se decodifica en el hilo de la ventana; pasarlo a otro si las animaciones muy grandes la frenan.
+enum Animacion {
+    WebP { wic: IWICImagingFactory, dec: IWICBitmapDecoder, cuantos: u32, i: u32 },
+}
+
+impl Animacion {
+    fn webp(wic: &IWICImagingFactory, datos: &[u8]) -> Result<Self> {
+        // SAFETY: objetos locales; el flujo guarda su propia copia de los datos.
+        unsafe {
+            let flujo = SHCreateMemStream(Some(datos)).ok_or_else(Error::empty)?;
+            let dec = wic.CreateDecoderFromStream(&flujo, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let cuantos = dec.GetFrameCount()?;
+            Ok(Self::WebP { wic: wic.clone(), dec, cuantos, i: 0 })
+        }
+    }
+
+    /// Ancho, alto, BGRA premultiplicado y duración en ms. Tras el último vuelve al primero.
+    fn siguiente(&mut self, maximo: u32) -> Result<(u32, u32, Vec<u8>, u32)> {
+        // SAFETY: objetos propios.
+        unsafe {
+            match self {
+                Self::WebP { wic, dec, cuantos, i } => {
+                    // WIC ya entrega cada cuadro compuesto sobre los anteriores.
+                    let cuadro = dec.GetFrame(*i)?;
+                    *i = (*i + 1) % *cuantos;
+                    let ms = cuadro.GetMetadataQueryReader().ok().and_then(|m| numero(&m, w!("/ANMF/FrameDuration"))).unwrap_or(100);
+                    let (ancho, alto, bgra) = pixeles(wic, &cuadro.cast()?, maximo)?;
+                    Ok((ancho, alto, bgra, espera(ms)))
+                }
+            }
+        }
+    }
 }
 
 fn fabrica() -> Result<IWICImagingFactory> {
@@ -73,10 +131,18 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
     unsafe {
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let cuantos = dec.GetFrameCount()?;
-        if cuantos > 1 && dec.GetContainerFormat()? == GUID_ContainerFormatGif {
+        let formato = dec.GetContainerFormat()?;
+        if cuantos > 1 && formato == GUID_ContainerFormatGif {
             return gif(gfx, &wic, &dec, cuantos);
         }
         let cuadro = dec.GetFrame(0)?;
+        // Si la animación no se puede leer, queda la imagen fija.
+        if cuantos > 1
+            && formato == GUID_ContainerFormatWebp
+            && let Ok(f) = webp(gfx, &wic, ruta)
+        {
+            return Ok(f);
+        }
         let giro = cuadro
             .GetMetadataQueryReader()
             .ok()
@@ -88,8 +154,14 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
                 _ => 0.0,
             });
         let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
-        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro })
+        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro, animacion: None })
     }
+}
+
+fn webp(gfx: &Gfx, wic: &IWICImagingFactory, ruta: &Path) -> Result<Foto> {
+    let mut animacion = Animacion::webp(wic, &std::fs::read(ruta).map_err(|_| Error::empty())?)?;
+    let (ancho, alto, bgra, ms) = animacion.siguiente(gfx.lado_maximo())?;
+    Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, ms)], ancho, alto, giro: 0.0, animacion: Some(animacion) })
 }
 
 /// Guarda en `destino` el trozo `zona` de `origen` (en fracciones de la imagen ya girada).
@@ -175,7 +247,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
             let meta = cuadro.GetMetadataQueryReader()?;
             let x = numero(&meta, w!("/imgdesc/Left")).unwrap_or(0) as usize;
             let y = numero(&meta, w!("/imgdesc/Top")).unwrap_or(0) as usize;
-            let espera = numero(&meta, w!("/grctlext/Delay")).unwrap_or(10) * 10;
+            let ms = numero(&meta, w!("/grctlext/Delay")).unwrap_or(10) * 10;
             let descarte = numero(&meta, w!("/grctlext/Disposal")).unwrap_or(0);
             let (w, h, parche) = pixeles(wic, &cuadro.cast()?, gfx.lado_maximo())?;
             let previo = (descarte == 3).then(|| lienzo.clone());
@@ -189,8 +261,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
                     }
                 }
             }
-            // Los navegadores tratan las esperas casi nulas como 100 ms.
-            cuadros.push((gfx.bitmap(ancho as u32, alto as u32, &lienzo)?, if espera < 20 { 100 } else { espera }));
+            cuadros.push((gfx.bitmap(ancho as u32, alto as u32, &lienzo)?, espera(ms)));
             if (cuadros.len() + 1) * lienzo.len() > MAX_GIF {
                 break;
             }
@@ -202,7 +273,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
                 lienzo = p;
             }
         }
-        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0 })
+        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0, animacion: None })
     }
 }
 
@@ -401,6 +472,26 @@ mod tests {
         assert!(super::guardar_recorte(&roto, &ruta, 0.0, [0.0, 0.0, 1.0, 1.0]).is_err());
         assert_eq!(std::fs::read(&ruta).unwrap(), nuevo);
         _ = (std::fs::remove_file(&ruta), std::fs::remove_file(&roto));
+    }
+
+    /// Compara con la muestra: un cuadrado que avanza 20 px por cuadro sobre fondo azul.
+    #[test]
+    #[ignore = "necesita la extensión WebP de Windows"]
+    fn webp_animado_da_todos_los_cuadros_y_repite() {
+        use windows::Win32::System::Com::*;
+        // SAFETY: COM para el hilo de la prueba.
+        unsafe { _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut a = super::Animacion::webp(&super::fabrica().unwrap(), include_bytes!("../assets/pruebas/animada.webp")).unwrap();
+        for i in (0..6).chain(0..6) {
+            let (w, h, bgra, ms) = a.siguiente(4096).unwrap();
+            assert_eq!((w, h, ms), (160, 96, 50 * (i as u32 + 1)));
+            // La fila 33 distingue también una imagen del revés.
+            for j in 0..6 {
+                let p = &bgra[(33 * w as usize + 20 + j * 20) * 4..][..4];
+                assert_eq!(p[0] < 100, i == j, "cuadro {i}, cuadrado {j}: {p:?}");
+                assert_eq!(p[3], 255);
+            }
+        }
     }
 
     #[test]

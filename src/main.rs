@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use ui::Zona;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -75,6 +75,8 @@ pub struct App {
     pub giro: f32,
     pub despl: (f32, f32),
     pub cuadro: usize,
+    /// Cuándo toca el cuadro siguiente de una animación.
+    toca: Instant,
     pub volumen: f64,
     pub silencio: bool,
     pub escala: f32,
@@ -137,7 +139,7 @@ impl App {
 
     /// Solo fotos fijas.
     pub fn puede_recortar(&self) -> bool {
-        matches!(&self.contenido, Contenido::Foto(f) if f.cuadros.len() == 1)
+        matches!(&self.contenido, Contenido::Foto(f) if !f.animada())
     }
 
     /// Medidas de la foto tal como se ve, ya girada.
@@ -258,8 +260,9 @@ impl App {
         };
         self.contenido = abierto.unwrap_or_else(|_| Contenido::Error(files::nombre(&ruta)));
         if let Contenido::Foto(f) = &self.contenido
-            && f.cuadros.len() > 1
+            && f.animada()
         {
+            self.toca = Instant::now() + Duration::from_millis(f.cuadros[0].1.into());
             // SAFETY: temporizador de la propia ventana.
             unsafe {
                 SetTimer(Some(self.ventana), GIF, f.cuadros[0].1, None);
@@ -902,9 +905,15 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_TIMER => {
                 con_estado(|e| {
                     if w.0 == GIF {
-                        if let Contenido::Foto(f) = &e.app.contenido {
-                            e.app.cuadro = (e.app.cuadro + 1) % f.cuadros.len();
-                            SetTimer(Some(h), GIF, f.cuadros[e.app.cuadro].1, None);
+                        if let Contenido::Foto(f) = &mut e.app.contenido {
+                            let Some(ms) = f.avanzar(&e.gfx, &mut e.app.cuadro) else {
+                                let _ = KillTimer(Some(h), GIF);
+                                return;
+                            };
+                            // Descuenta lo que tardan el temporizador y la decodificación.
+                            let ahora = Instant::now();
+                            e.app.toca = (e.app.toca + Duration::from_millis(ms.into())).max(ahora);
+                            SetTimer(Some(h), GIF, (e.app.toca - ahora).as_millis() as u32, None);
                             repintar(h);
                         }
                     } else if e.app.mirar_aspecto() || (e.app.completa && !e.app.controles_visibles()) {
@@ -1063,6 +1072,7 @@ fn main() -> Result<()> {
             giro: 0.0,
             despl: (0.0, 0.0),
             cuadro: 0,
+            toca: Instant::now(),
             volumen: 1.0,
             silencio: false,
             escala: GetDpiForWindow(h) as f32 / 96.0 * ZOOM,
