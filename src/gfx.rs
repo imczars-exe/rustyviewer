@@ -172,6 +172,15 @@ impl Gfx {
         unsafe { self.ctx.FillRoundedRectangle(&rr, self.brocha(c)) }
     }
 
+    /// Caja translúcida.
+    pub fn velo(&self, r: D2D_RECT_F, c: Rgb, a: f32) {
+        // SAFETY: dibujo entre `empezar` y `terminar`.
+        unsafe {
+            self.pincel.SetColor(&D2D1_COLOR_F { a, ..color(c) });
+            self.ctx.FillRectangle(&r, &self.pincel);
+        }
+    }
+
     pub fn contorno(&self, r: D2D_RECT_F, radio: f32, c: Rgb, grosor: f32) {
         let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radio, radiusY: radio };
         // SAFETY: dibujo entre `empezar` y `terminar`.

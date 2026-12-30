@@ -2,7 +2,7 @@
 # Usage: .\empaquetar.ps1 -Exe <built rustyviewer.exe>
 param([string]$Exe = "$PSScriptRoot\target\release\rustyviewer.exe", [string]$Salida = "$PSScriptRoot\paquete")
 $ErrorActionPreference = 'Stop'
-$version = '0.2.2'
+$version = '0.2.3'
 New-Item -ItemType Directory -Path $Salida -Force | Out-Null
 $zip = Join-Path $Salida "rustyviewer-$version-x64.zip"
 # rustyfiles requires rustyviewer.exe at the root of the ZIP.

@@ -8,6 +8,8 @@ mod ui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -19,10 +21,13 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::MF_MEDIA_ENGINE_EVENT_ERROR;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -51,6 +56,19 @@ pub struct App {
     pub desplazamiento: usize,
     pub seguir: bool,
     pub paneles: bool,
+    pub info: bool,
+    pub recortando: bool,
+    /// [x0, y0, x1, y1] de la selección, en fracciones de la foto como se ve.
+    pub seleccion: Option<[f32; 4]>,
+    /// Elegida en el menú: 0 libre, 1 original, 2 cuadrado, 3.. `files::PROPORCIONES`.
+    pub proporcion: usize,
+    pub menu_proporcion: bool,
+    /// Dónde empezó el arrastre del marco, y cómo estaba.
+    asidero: ((f32, f32), [f32; 4]),
+    /// Dónde quedó dibujada la foto entera.
+    pub vista: D2D_RECT_F,
+    /// Fecha de modificación del archivo abierto, ya en el formato de Windows.
+    pub fecha: String,
     pub completa: bool,
     pub maximizada: bool,
     pub zoom: f32,
@@ -88,6 +106,10 @@ enum Accion {
     Maximizar,
     Cerrar,
     Completa,
+    Eliminar,
+    Copiar,
+    Ubicacion,
+    GuardarRecorte,
 }
 
 impl App {
@@ -111,6 +133,63 @@ impl App {
             Contenido::Video(v) => v.medidas(),
             _ => (0, 0),
         }
+    }
+
+    /// Solo fotos fijas.
+    pub fn puede_recortar(&self) -> bool {
+        matches!(&self.contenido, Contenido::Foto(f) if f.cuadros.len() == 1)
+    }
+
+    /// Medidas de la foto tal como se ve, ya girada.
+    pub fn medidas_vistas(&self) -> (u32, u32) {
+        let (w, h) = self.medidas();
+        let propio = if let Contenido::Foto(f) = &self.contenido { f.giro } else { 0.0 };
+        if ((propio + self.giro) / 90.0).round() as i32 % 2 != 0 { (h, w) } else { (w, h) }
+    }
+
+    pub fn proporcion_elegida(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.medidas_vistas();
+        match self.proporcion {
+            0 => None,
+            1 => Some(files::reducida(w, h)),
+            2 => Some((1, 1)),
+            i => files::PROPORCIONES.get(i - 3).copied(),
+        }
+    }
+
+    /// La proporción en fracciones de la foto.
+    fn forma(&self) -> Option<f32> {
+        let (w, h) = self.medidas_vistas();
+        let (a, b) = self.proporcion_elegida()?;
+        Some(a as f32 / b as f32 * h as f32 / w.max(1) as f32)
+    }
+
+    /// Marco a toda la foto, o lo más grande que permita la proporción.
+    fn marco_inicial(&mut self) {
+        self.seleccion = Some(self.forma().map_or([0.0, 0.0, 1.0, 1.0], files::recorte_centrado));
+    }
+
+    fn alternar_recorte(&mut self) {
+        self.recortando = !self.recortando && self.puede_recortar();
+        (self.seleccion, self.proporcion, self.menu_proporcion) = (None, 0, false);
+        if self.recortando {
+            (self.zoom, self.despl) = (0.0, (0.0, 0.0));
+            self.marco_inicial();
+        }
+    }
+
+    fn girar(&mut self) {
+        self.giro = (self.giro + 90.0) % 360.0;
+        if self.recortando {
+            self.marco_inicial();
+        }
+    }
+
+    /// El ratón como fracción de la foto dibujada.
+    fn en_foto(&self) -> (f32, f32) {
+        let v = self.vista;
+        let f = |p: f32, a: f32, b: f32| (p - a) / (b - a).max(1.0);
+        (f(self.raton.0, v.left, v.right), f(self.raton.1, v.top, v.bottom))
     }
 
     pub fn miniatura(&mut self, ruta: &Path) -> Option<(ID2D1Bitmap1, u32, u32)> {
@@ -163,7 +242,10 @@ impl App {
             let _ = KillTimer(Some(self.ventana), GIF);
         }
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
-        self.bytes = std::fs::metadata(&ruta).ok().map(|m| m.len());
+        (self.recortando, self.seleccion, self.menu_proporcion) = (false, None, false);
+        let datos = std::fs::metadata(&ruta).ok();
+        self.bytes = datos.as_ref().map(|m| m.len());
+        self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
         self.serie += 1;
         if files::es_video(&ruta) && gfx.acelerar() {
             // Las miniaturas eran del dibujo anterior: se vuelven a pedir.
@@ -195,6 +277,41 @@ impl App {
         // SAFETY: cambiar el título no reentra en el estado (el mensaje lo atiende DefWindowProc).
         unsafe {
             let _ = SetWindowTextW(self.ventana, &HSTRING::from(titulo));
+        }
+    }
+
+    /// Tras borrar: pasa al siguiente (o al anterior). Si el archivo sigue ahí, lo vuelve a abrir.
+    fn tras_eliminar(&mut self, gfx: &mut gfx::Gfx, ruta: PathBuf) {
+        if ruta.exists() {
+            return self.abrir(gfx, ruta);
+        }
+        let i = self.posicion();
+        self.miniaturas.remove(&ruta);
+        self.archivo = None;
+        self.releer_de(ruta.parent());
+        match i.and_then(|i| self.archivos.get(i.min(self.archivos.len().saturating_sub(1)))) {
+            Some(p) if self.explorando.is_none() => self.abrir(gfx, p.clone()),
+            _ => {
+                // SAFETY: cancela la animación del GIF borrado y quita su nombre del título.
+                unsafe {
+                    let _ = SetWindowTextW(self.ventana, w!("rustyviewer"));
+                    let _ = KillTimer(Some(self.ventana), GIF);
+                }
+                if self.explorando.is_none() {
+                    self.explorando = ruta.parent().map(Path::to_path_buf);
+                }
+                self.releer();
+            }
+        }
+    }
+
+    fn releer_de(&mut self, dir: Option<&Path>) {
+        if self.explorando.is_none()
+            && let Some(d) = dir
+        {
+            (self.carpetas, self.archivos) = files::listar(d);
+        } else {
+            self.releer();
         }
     }
 
@@ -249,6 +366,11 @@ impl App {
         let x = self.raton.0;
         let f = |(a, b): (f32, f32)| ((x - a) / (b - a).max(1.0)).clamp(0.0, 1.0) as f64;
         match self.arrastre {
+            Some(Zona::Seleccion(hx, hy)) => {
+                let (x, y) = self.en_foto();
+                let ((px, py), s) = self.asidero;
+                self.seleccion = Some(files::ajustar_recorte(s, (hx, hy), (x - px, y - py), self.forma()));
+            }
             Some(Zona::Volumen) => self.poner_volumen(f(self.pista_volumen), false),
             Some(Zona::Tiempo) => {
                 if let Contenido::Video(v) = &self.contenido {
@@ -266,6 +388,10 @@ impl App {
     }
 
     fn pulsar(&mut self, gfx: &mut gfx::Gfx, zona: Zona) -> Option<Accion> {
+        // Cualquier clic fuera del menú lo cierra.
+        if !matches!(zona, Zona::Proporciones | Zona::Proporcion(_) | Zona::Nada) {
+            self.menu_proporcion = false;
+        }
         match zona {
             Zona::Lista => self.paneles = !self.paneles,
             Zona::Anterior => self.saltar(gfx, -1),
@@ -279,8 +405,23 @@ impl App {
             Zona::Alejar => self.zoom = (self.zoom - 0.25).max(-3.0),
             Zona::Acercar => self.zoom = (self.zoom + 0.25).min(5.0),
             Zona::Ajustar => (self.zoom, self.despl) = (0.0, (0.0, 0.0)),
-            Zona::Girar => self.giro = (self.giro + 90.0) % 360.0,
+            Zona::Girar => self.girar(),
+            Zona::Recortar => self.alternar_recorte(),
+            Zona::Cancelar => self.alternar_recorte(),
+            Zona::Proporciones => self.menu_proporcion = !self.menu_proporcion,
+            Zona::Proporcion(i) => {
+                (self.proporcion, self.menu_proporcion) = (i, false);
+                self.marco_inicial();
+            }
+            Zona::Guardar => return Some(Accion::GuardarRecorte),
+            Zona::Seleccion(..) => {
+                self.asidero = (self.en_foto(), self.seleccion?);
+                self.arrastre = Some(zona);
+            }
             Zona::Pausa => self.pausar(),
+            Zona::Info => self.info = !self.info,
+            Zona::Copiar => return Some(Accion::Copiar),
+            Zona::Ubicacion => return Some(Accion::Ubicacion),
             Zona::Silencio => self.poner_volumen(self.volumen, !self.silencio),
             Zona::Volumen | Zona::Tiempo => {
                 self.arrastre = Some(zona);
@@ -326,8 +467,14 @@ impl App {
             VK_SPACE => self.pausar(),
             VK_TAB => self.paneles = !self.paneles,
             VK_M => self.poner_volumen(self.volumen, !self.silencio),
-            VK_R => self.giro = (self.giro + 90.0) % 360.0,
+            VK_R => self.girar(),
+            VK_C => self.alternar_recorte(),
+            VK_RETURN if self.recortando => return Some(Accion::GuardarRecorte),
+            VK_ESCAPE if self.menu_proporcion => self.menu_proporcion = false,
+            VK_ESCAPE if self.recortando => self.alternar_recorte(),
             VK_F => return Some(Accion::Completa),
+            VK_I => self.info = !self.info,
+            VK_DELETE => return Some(Accion::Eliminar),
             VK_ESCAPE if self.completa => return Some(Accion::Completa),
             VK_Q => return Some(Accion::Cerrar),
             _ => {}
@@ -386,8 +533,164 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
             Accion::Maximizar => _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Accion::Completa => pantalla_completa(h),
+            Accion::Eliminar => eliminar(h),
+            Accion::GuardarRecorte => guardar_recorte(h),
+            Accion::Copiar | Accion::Ubicacion => {
+                let Some(ruta) = con_estado(|e| e.app.archivo.clone()).flatten() else { return };
+                if matches!(accion, Accion::Copiar) { copiar(h, &ruta) } else { mostrar(&ruta) }
+            }
         }
     }
+}
+
+/// Pregunta dónde guardar la selección, la guarda y la abre.
+unsafe fn guardar_recorte(h: HWND) {
+    let Some((origen, zona, giro, t)) = con_estado(|e| {
+        let a = &e.app;
+        let Contenido::Foto(f) = &a.contenido else { return None };
+        Some((a.archivo.clone()?, a.seleccion.filter(|_| a.recortando)?, (f.giro + a.giro) % 360.0, a.textos()))
+    })
+    .flatten() else {
+        return;
+    };
+    // SAFETY: diálogo de la propia ventana, sin el estado prestado (atiende mensajes).
+    let Some(destino) = (unsafe { preguntar_destino(h, &files::destino_recorte(&origen, t.recorte)) }) else { return };
+    let error = con_estado(|e| match media::guardar_recorte(&origen, &destino, giro, zona) {
+        Ok(()) => {
+            e.app.miniaturas.remove(&destino);
+            e.app.abrir(&mut e.gfx, destino);
+            e.app.releer();
+            None
+        }
+        Err(_) => Some(t.no_guarda),
+    })
+    .flatten();
+    if let Some(m) = error {
+        // SAFETY: cuadro de diálogo de la propia ventana, sin el estado prestado.
+        unsafe { MessageBoxW(Some(h), &HSTRING::from(m), w!("rustyviewer"), MB_OK | MB_ICONWARNING) };
+    }
+    repintar(h);
+}
+
+/// El "Guardar como" de Windows, empezando en la carpeta y con el nombre de `propuesto`.
+/// `None` si se cancela.
+unsafe fn preguntar_destino(h: HWND, propuesto: &Path) -> Option<PathBuf> {
+    let tipos = [
+        COMDLG_FILTERSPEC { pszName: w!("PNG"), pszSpec: w!("*.png") },
+        COMDLG_FILTERSPEC { pszName: w!("JPEG"), pszSpec: w!("*.jpg;*.jpeg") },
+        COMDLG_FILTERSPEC { pszName: w!("BMP"), pszSpec: w!("*.bmp") },
+        COMDLG_FILTERSPEC { pszName: w!("TIFF"), pszSpec: w!("*.tif;*.tiff") },
+    ];
+    let ext = files::extension(propuesto);
+    let indice = match ext.as_str() {
+        "jpg" | "jpeg" => 2,
+        "bmp" => 3,
+        "tif" | "tiff" => 4,
+        _ => 1,
+    };
+    // SAFETY: objetos COM locales; la ruta devuelta se libera tras copiarla.
+    let elegido = unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetFileTypes(&tipos).ok()?;
+        d.SetFileTypeIndex(indice).ok()?;
+        d.SetDefaultExtension(&HSTRING::from(ext.as_str())).ok()?;
+        d.SetFileName(&HSTRING::from(files::nombre(propuesto))).ok()?;
+        if let Some(carpeta) = propuesto.parent()
+            && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(carpeta), None)
+        {
+            let _ = d.SetFolder(&item);
+        }
+        d.Show(Some(h)).ok()?;
+        let ruta = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let elegido = ruta.to_string();
+        CoTaskMemFree(Some(ruta.0 as *const _));
+        PathBuf::from(elegido.ok()?)
+    };
+    // Con otra extensión quedaría un PNG disfrazado.
+    if ["png", "jpg", "jpeg", "bmp", "tif", "tiff"].contains(&files::extension(&elegido).as_str()) {
+        return Some(elegido);
+    }
+    let mut con_png = elegido.into_os_string();
+    con_png.push(".png");
+    Some(con_png.into())
+}
+
+/// Manda el archivo abierto a la Papelera, preguntando antes. Los avisos de Windows atienden
+/// mensajes, así que aquí no se puede tener el estado prestado mientras se muestran.
+unsafe fn eliminar(h: HWND) {
+    let Some((ruta, pregunta)) = con_estado(|e| {
+        Some((e.app.archivo.clone().filter(|p| p.is_file())?, e.app.textos().eliminar))
+    })
+    .flatten() else {
+        return;
+    };
+    let mensaje = HSTRING::from(format!("{pregunta}\n\n{}", files::nombre(&ruta)));
+    // SAFETY: cuadro de diálogo de la propia ventana.
+    if unsafe { MessageBoxW(Some(h), &mensaje, w!("rustyviewer"), MB_YESNO | MB_ICONWARNING) } != IDYES {
+        return;
+    }
+    // Un video abierto tiene el archivo cogido: se suelta antes de moverlo.
+    con_estado(|e| (e.app.contenido, e.app.recortando) = (Contenido::Nada, false));
+    let desde: Vec<u16> = ruta.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut orden = SHFILEOPSTRUCTW {
+        hwnd: h,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(desde.as_ptr()),
+        // WANTNUKEWARNING: avisa si no puede ir a la Papelera y se borraría del todo.
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) as u16,
+        ..Default::default()
+    };
+    // SAFETY: la lista de rutas termina en doble nulo y vive durante la llamada.
+    unsafe {
+        SHFileOperationW(&mut orden);
+    }
+    con_estado(|e| e.app.tras_eliminar(&mut e.gfx, ruta));
+    repintar(h);
+}
+
+/// La ruta del archivo, al portapapeles.
+unsafe fn copiar(h: HWND, ruta: &Path) {
+    let texto: Vec<u16> = ruta.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: bloque del tamaño del texto; si el portapapeles lo acepta, pasa a ser suyo.
+    unsafe {
+        if OpenClipboard(Some(h)).is_err() {
+            return;
+        }
+        if EmptyClipboard().is_ok()
+            && let Ok(bloque) = GlobalAlloc(GMEM_MOVEABLE, texto.len() * 2)
+        {
+            let p = GlobalLock(bloque).cast::<u16>();
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(texto.as_ptr(), p, texto.len());
+                let _ = GlobalUnlock(bloque);
+                const CF_UNICODETEXT: u32 = 13;
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(bloque.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// Abre el Explorador con el archivo seleccionado.
+unsafe fn mostrar(ruta: &Path) {
+    // SAFETY: identificador creado a partir de la ruta y liberado aquí.
+    unsafe {
+        let id = ILCreateFromPathW(&HSTRING::from(ruta.as_os_str()));
+        if !id.is_null() {
+            let _ = SHOpenFolderAndSelectItems(id, None, 0);
+            ILFree(Some(id));
+        }
+    }
+}
+
+fn fecha(momento: u64) -> String {
+    let f = FILETIME { dwLowDateTime: momento as u32, dwHighDateTime: (momento >> 32) as u32 };
+    let mut texto = [0u16; 128];
+    let mut formato = FDTF_SHORTDATE | FDTF_SHORTTIME;
+    // SAFETY: búfer local; la función devuelve cuántos caracteres escribió, con el nulo.
+    let n = unsafe { SHFormatDateTimeW(&f, Some(&mut formato), &mut texto) };
+    // Windows intercala marcas de dirección invisibles que se dibujan como cuadros.
+    String::from_utf16_lossy(&texto[..(n.max(1) - 1) as usize]).replace(['\u{200E}', '\u{200F}'], "")
 }
 
 unsafe fn pantalla_completa(h: HWND) {
@@ -545,7 +848,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                     let m = e.app.area_media;
                     if x >= m.left && x < m.right && y >= m.top && y < m.bottom {
-                        if msg == WM_LBUTTONDBLCLK {
+                        e.app.menu_proporcion = false;
+                        if msg == WM_LBUTTONDBLCLK && !e.app.recortando {
                             return Some(Accion::Completa);
                         }
                         if e.app.zoom > 0.0 {
@@ -565,6 +869,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
                 con_estado(|e| (e.app.arrastre, e.app.agarre) = (None, None));
+                // La cuadrícula y las medidas solo se ven mientras se arrastra.
+                repintar(h);
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
@@ -633,6 +939,21 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
             WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
+                let flecha = con_estado(|e| {
+                    let (x, y) = e.app.raton;
+                    match e.app.arrastre.clone().or_else(|| e.app.zona_en(x, y))? {
+                        Zona::Seleccion(0, 0) => Some(IDC_SIZEALL),
+                        Zona::Seleccion(_, 0) => Some(IDC_SIZEWE),
+                        Zona::Seleccion(0, _) => Some(IDC_SIZENS),
+                        Zona::Seleccion(hx, hy) => Some(if hx == hy { IDC_SIZENWSE } else { IDC_SIZENESW }),
+                        _ => None,
+                    }
+                })
+                .flatten();
+                if let Some(flecha) = flecha {
+                    SetCursor(LoadCursorW(None, flecha).ok());
+                    return LRESULT(1);
+                }
                 if con_estado(|e| e.app.completa && !e.app.controles_visibles()) == Some(true) {
                     SetCursor(None);
                     return LRESULT(1);
@@ -727,7 +1048,15 @@ fn main() -> Result<()> {
             archivos: Vec::new(),
             desplazamiento: 0,
             seguir: false,
-            paneles: true,
+            paneles: false,
+            info: false,
+            recortando: false,
+            seleccion: None,
+            proporcion: 0,
+            menu_proporcion: false,
+            asidero: Default::default(),
+            vista: Default::default(),
+            fecha: String::new(),
             completa: false,
             maximizada: false,
             zoom: 0.0,

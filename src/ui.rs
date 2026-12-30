@@ -28,6 +28,8 @@ const MINIMIZAR: char = '\u{E921}';
 const MAXIMIZAR: char = '\u{E922}';
 const RESTAURAR: char = '\u{E923}';
 const CERRAR: char = '\u{E8BB}';
+const INFO: char = '\u{E946}';
+const RECORTAR: char = '\u{E7A8}';
 
 #[derive(Clone)]
 pub enum Zona {
@@ -44,6 +46,16 @@ pub enum Zona {
     Ajustar,
     Girar,
     Completa,
+    Info,
+    Copiar,
+    Ubicacion,
+    Recortar,
+    Guardar,
+    Cancelar,
+    /// Arrastre del marco del recorte: (0, 0) lo mueve; si no, el borde o esquina que se estira.
+    Seleccion(i8, i8),
+    Proporciones,
+    Proporcion(usize),
     Pausa,
     Silencio,
     Volumen,
@@ -100,14 +112,179 @@ impl Lienzo<'_> {
         self.g.contorno(r, radio, self.app.aspecto.borde, 1.0);
     }
 
-    fn herramientas(&self) -> [(char, Zona); 5] {
-        [
-            (ALEJAR, Zona::Alejar),
-            (ACERCAR, Zona::Acercar),
-            (AJUSTAR, Zona::Ajustar),
-            (GIRAR, Zona::Girar),
-            (if self.app.completa { VENTANA } else { COMPLETA }, Zona::Completa),
-        ]
+    fn herramientas(&self) -> Vec<(char, Zona)> {
+        let mut v = vec![(ALEJAR, Zona::Alejar), (ACERCAR, Zona::Acercar), (AJUSTAR, Zona::Ajustar), (GIRAR, Zona::Girar)];
+        if self.app.puede_recortar() {
+            v.push((RECORTAR, Zona::Recortar));
+        }
+        v.push((if self.app.completa { VENTANA } else { COMPLETA }, Zona::Completa));
+        v
+    }
+
+    /// Velo fuera de la selección, marco con tiradores y, al arrastrar, cuadrícula y medidas.
+    fn seleccion(&mut self) {
+        let Some(s) = self.app.seleccion.filter(|_| self.app.recortando) else { return };
+        let v = self.app.vista;
+        let (w, h) = (v.right - v.left, v.bottom - v.top);
+        let r = rect(v.left + s[0] * w, v.top + s[1] * h, v.left + s[2] * w, v.top + s[3] * h);
+        let (negro, blanco) = ([0.0; 3], [1.0; 3]);
+        for fuera in [
+            rect(v.left, v.top, v.right, r.top),
+            rect(v.left, r.bottom, v.right, v.bottom),
+            rect(v.left, r.top, r.left, r.bottom),
+            rect(r.right, r.top, v.right, r.bottom),
+        ] {
+            self.g.velo(fuera, negro, 0.6);
+        }
+        self.g.contorno(r, 0.0, blanco, 1.0);
+        let arrastrando = matches!(self.app.arrastre, Some(Zona::Seleccion(..)));
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        if arrastrando {
+            for i in [1.0, 2.0] {
+                let (x, y) = (r.left + (r.right - r.left) * i / 3.0, r.top + (r.bottom - r.top) * i / 3.0);
+                self.g.velo(rect(x, r.top, x + 1.0, r.bottom), blanco, 0.5);
+                self.g.velo(rect(r.left, y, r.right, y + 1.0), blanco, 0.5);
+            }
+        }
+        // Dentro se mueve; los tiradores (apuntados después, ganan) estiran.
+        self.zona(r, Zona::Seleccion(0, 0));
+        let (g, largo, toque) = (self.px(2.0), self.px(20.0).min((r.right - r.left) / 3.0).min((r.bottom - r.top) / 3.0), self.px(12.0));
+        for (hx, hy) in [(0i8, -1i8), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let x = [r.left, cx, r.right][(hx + 1) as usize];
+            let y = [r.top, cy, r.bottom][(hy + 1) as usize];
+            // Un trazo por cada borde que toca: las esquinas quedan en L.
+            let mut trazos = Vec::new();
+            if hy != 0 {
+                let (a, b) = match hx { -1 => (x - g, x + largo), 1 => (x - largo, x + g), _ => (x - largo / 2.0, x + largo / 2.0) };
+                trazos.push(rect(a, y - g, b, y + g));
+            }
+            if hx != 0 {
+                let (a, b) = match hy { -1 => (y - g, y + largo), 1 => (y - largo, y + g), _ => (y - largo / 2.0, y + largo / 2.0) };
+                trazos.push(rect(x - g, a, x + g, b));
+            }
+            for t in &trazos {
+                self.g.velo(rect(t.left - 1.0, t.top - 1.0, t.right + 1.0, t.bottom + 1.0), negro, 0.35);
+            }
+            for t in &trazos {
+                self.g.caja(*t, g, blanco);
+            }
+            let zona = match (hx, hy) {
+                (0, _) => rect(r.left + toque, y - toque, r.right - toque, y + toque),
+                (_, 0) => rect(x - toque, r.top + toque, x + toque, r.bottom - toque),
+                _ => rect(x - toque, y - toque, x + toque, y + toque),
+            };
+            self.zona(zona, Zona::Seleccion(hx, hy));
+        }
+        if arrastrando {
+            let (vw, vh) = self.app.medidas_vistas();
+            let (_, _, pw, ph) = files::en_pixeles(s, vw, vh);
+            self.etiqueta(&format!("{pw} x {ph}"), cx, r.bottom - self.px(24.0));
+            let (a, b) = self.app.proporcion_elegida().unwrap_or_else(|| files::reducida(pw, ph));
+            if a.max(b) <= 21 {
+                self.etiqueta(&format!("{a} : {b}"), cx, r.top + self.px(24.0));
+            }
+        }
+    }
+
+    fn etiqueta(&mut self, s: &str, cx: f32, cy: f32) {
+        let medida = 13.0 * self.app.escala * self.app.aspecto.escala_texto;
+        let w = self.g.ancho_texto(s, &self.app.aspecto.letra, medida) / 2.0 + self.px(8.0);
+        let r = rect(cx - w, cy - self.px(13.0), cx + w, cy + self.px(13.0));
+        self.g.velo(r, [0.0; 3], 0.75);
+        self.texto(s, 13.0, r, [1.0; 3], Alinear::Centro);
+    }
+
+    fn nombre_proporcion(&self, i: usize) -> String {
+        let t = self.app.textos();
+        match i {
+            0 => t.libre.into(),
+            1 => t.original.into(),
+            2 => t.cuadrado.into(),
+            _ => files::PROPORCIONES.get(i - 3).map(|(a, b)| format!("{a}:{b}")).unwrap_or_default(),
+        }
+    }
+
+    /// Botones del recorte, centrados en la altura `y`, fuera de la foto.
+    fn barra_recorte(&mut self, medio: f32, y: f32) {
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let caja = rect(medio - self.px(210.0), y - self.px(24.0), medio + self.px(210.0), y + self.px(24.0));
+        self.panel(caja, self.px(12.0));
+        self.zona(caja, Zona::Nada);
+        let mut x = caja.left + self.px(8.0);
+        let proporcion = format!("{}  ▾", self.nombre_proporcion(self.app.proporcion));
+        let botones = [
+            (proporcion.as_str(), Zona::Proporciones, 148.0, a.borde),
+            (t.guardar, Zona::Guardar, 140.0, a.acento),
+            (t.cancelar, Zona::Cancelar, 100.0, a.borde),
+        ];
+        for (s, z, ancho, marco) in botones {
+            let b = rect(x, y - self.px(16.0), x + self.px(ancho), y + self.px(16.0));
+            if self.zona(b, z) {
+                self.g.caja(b, self.px(8.0), a.elegido);
+            }
+            self.g.contorno(b, self.px(8.0), marco, 1.0);
+            self.texto(s, 13.0, b, a.texto, Alinear::Centro);
+            x = b.right + self.px(8.0);
+        }
+    }
+
+    /// Rejilla de proporciones, sobre la barra (o debajo en pantalla completa).
+    fn menu_proporciones(&mut self) {
+        let Some((barra, _)) = self.app.zonas.iter().find(|(_, z)| matches!(z, Zona::Proporciones)).cloned() else { return };
+        let a = self.app.aspecto.clone();
+        let (cw, ch, m) = (self.px(76.0), self.px(60.0), self.px(8.0));
+        let (w, h) = (cw * 4.0 + m * 2.0, ch * 4.0 + m * 2.0);
+        let y0 = if barra.top - h - m * 2.0 > 0.0 { barra.top - h - m * 1.5 } else { barra.bottom + m * 1.5 };
+        let caja = rect(barra.left - m, y0, barra.left - m + w, y0 + h);
+        self.panel(caja, self.px(12.0));
+        self.zona(caja, Zona::Nada);
+        let (vw, vh) = self.app.medidas_vistas();
+        for i in 0..3 + files::PROPORCIONES.len() {
+            let (x, y) = (caja.left + m + (i % 4) as f32 * cw, caja.top + m + (i / 4) as f32 * ch);
+            let celda = rect(x + 2.0, y + 2.0, x + cw - 2.0, y + ch - 2.0);
+            if self.zona(celda, Zona::Proporcion(i)) {
+                self.g.caja(celda, self.px(8.0), a.elegido);
+            }
+            if i == self.app.proporcion {
+                self.g.contorno(celda, self.px(8.0), a.acento, 1.5);
+            }
+            // Dibujito con la forma de la proporción.
+            let forma = match i {
+                0 => 1.3,
+                1 => vw as f32 / vh.max(1) as f32,
+                2 => 1.0,
+                _ => files::PROPORCIONES[i - 3].0 as f32 / files::PROPORCIONES[i - 3].1 as f32,
+            };
+            let lado = self.px(20.0);
+            let (fw, fh) = (lado * forma.min(1.0), lado / forma.max(1.0));
+            let (cx, cy) = (x + cw / 2.0, y + self.px(21.0));
+            self.g.contorno(rect(cx - fw / 2.0, cy - fh / 2.0, cx + fw / 2.0, cy + fh / 2.0), self.px(2.0), a.texto, 1.0);
+            let nombre = self.nombre_proporcion(i);
+            self.texto(&nombre, 11.0, rect(x, y + self.px(36.0), x + cw, y + ch - 2.0), a.texto, Alinear::Centro);
+        }
+    }
+
+    /// Anterior y siguiente, a los lados de la foto; en los extremos no sale la que sobra.
+    fn flechas(&mut self, area: D2D_RECT_F) {
+        let Some(i) = self.app.posicion().filter(|_| self.app.explorando.is_none()) else { return };
+        let a = self.app.aspecto.clone();
+        let (y, k, sep) = ((area.top + area.bottom) / 2.0, self.px(20.0), self.px(30.0));
+        let lados = [
+            (i > 0, area.left + sep, ANTERIOR, Zona::Anterior),
+            (i + 1 < self.app.archivos.len(), area.right - sep, SIGUIENTE, Zona::Siguiente),
+        ];
+        for (hay, x, ch, z) in lados {
+            if !hay {
+                continue;
+            }
+            let r = rect(x - k, y - k, x + k, y + k);
+            self.panel(r, k);
+            if self.zona(r, z) {
+                self.g.caja(r, k, a.elegido);
+            }
+            self.icono(x, y, ch, 14.0, a.texto);
+        }
     }
 
     fn superior(&mut self, ancho: f32, alto: f32) {
@@ -136,6 +313,8 @@ impl Lienzo<'_> {
         let mut derecha = ancho - self.px(46.0) * 3.0 - self.px(28.0);
         let raya = derecha + self.px(22.0);
         self.g.caja(rect(raya, self.px(14.0), raya + 1.0, alto - self.px(14.0)), 0.0, self.app.aspecto.borde);
+        self.boton(derecha, y, INFO, Zona::Info, if self.app.info { acento } else { texto });
+        derecha -= self.px(36.0);
         for (ch, z) in self.herramientas().into_iter().rev() {
             self.boton(derecha, y, ch, z, texto);
             derecha -= self.px(36.0);
@@ -279,9 +458,65 @@ impl Lienzo<'_> {
             partes.push(format!("{w} × {h}"));
         }
         if let Some(b) = self.app.bytes {
-            partes.push(if b >= 1 << 20 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b.div_ceil(1024)) });
+            partes.push(files::peso(b));
         }
         self.texto(&partes.join("    "), 12.0, r, tenue, Alinear::Derecha);
+    }
+
+    /// Corta un texto largo (una ruta) en los renglones que quepan.
+    fn renglones(&mut self, s: &str, medida: f32, ancho: f32) -> Vec<String> {
+        let medida = medida * self.app.escala * self.app.aspecto.escala_texto;
+        let mut v = vec![String::new()];
+        for c in s.chars() {
+            let ultimo = v.last_mut().unwrap();
+            ultimo.push(c);
+            if ultimo.chars().count() > 1 && self.g.ancho_texto(ultimo, &self.app.aspecto.letra, medida) > ancho {
+                ultimo.pop();
+                v.push(c.to_string());
+            }
+        }
+        v
+    }
+
+    fn informacion(&mut self, r: D2D_RECT_F) {
+        self.panel(r, self.px(14.0));
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let (x0, x1) = (r.left + self.px(16.0), r.right - self.px(16.0));
+        let fila = self.px(20.0);
+        let mut y = r.top + self.px(14.0);
+        self.texto(t.info, 16.0, rect(x0, y, x1, y + fila), a.texto, Alinear::Izquierda);
+        y += self.px(36.0);
+        let Some(ruta) = self.app.archivo.clone() else { return };
+        let (w, h) = self.app.medidas();
+        let datos = [
+            (t.nombre, nombre(&ruta)),
+            (t.fecha, self.app.fecha.clone()),
+            (t.medidas, if w > 0 { format!("{w} × {h}") } else { String::new() }),
+            (t.peso, self.app.bytes.map(files::peso).unwrap_or_default()),
+            (t.carpeta, ruta.parent().map(|p| p.display().to_string()).unwrap_or_default()),
+        ];
+        for (titulo, valor) in datos {
+            if valor.is_empty() {
+                continue;
+            }
+            self.texto(titulo, 12.0, rect(x0, y, x1, y + fila), a.tenue, Alinear::Izquierda);
+            y += fila;
+            for l in self.renglones(&valor, 13.0, x1 - x0) {
+                self.texto(&l, 13.0, rect(x0, y, x1, y + fila), a.texto, Alinear::Izquierda);
+                y += fila;
+            }
+            y += self.px(10.0);
+        }
+        for (s, z) in [(t.copiar, Zona::Copiar), (t.ubicacion, Zona::Ubicacion)] {
+            let b = rect(x0, y, x1, y + self.px(32.0));
+            if self.zona(b, z) {
+                self.g.caja(b, self.px(8.0), a.elegido);
+            }
+            self.g.contorno(b, self.px(8.0), a.borde, 1.0);
+            self.texto(s, 13.0, b, a.texto, Alinear::Centro);
+            y += self.px(40.0);
+        }
     }
 
     fn deslizador(&mut self, x0: f32, x1: f32, y: f32, f: f32) {
@@ -364,17 +599,18 @@ impl Lienzo<'_> {
         let (cx, cy) = ((area.left + area.right) / 2.0 + self.app.despl.0, (area.top + area.bottom) / 2.0 + self.app.despl.1);
         self.g.recortar(area);
         self.g.imagen(&bmp, rect(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0), giro, None);
-        if !self.app.completa {
-            // Esquinas redondas en la parte visible.
-            let (mw, mh) = if tumbada { (dh, dw) } else { (dw, dh) };
-            let visible = rect((cx - mw / 2.0).max(area.left), (cy - mh / 2.0).max(area.top), (cx + mw / 2.0).min(area.right), (cy + mh / 2.0).min(area.bottom));
-            let radio = self.px(16.0).min((visible.right - visible.left) / 2.0).min((visible.bottom - visible.top) / 2.0);
-            if radio > 0.0 {
-                self.g.esquinas(visible, radio, self.app.aspecto.fondo);
-            }
-        }
+        let (mw, mh) = if tumbada { (dh, dw) } else { (dw, dh) };
+        self.app.vista = rect(cx - mw / 2.0, cy - mh / 2.0, cx + mw / 2.0, cy + mh / 2.0);
         self.g.soltar_recorte();
+        // Fuera del recorte de dibujo: los tiradores asoman un poco.
+        self.seleccion();
     }
+}
+
+const FONDO_RECORTE: files::Rgb = [0.11, 0.11, 0.11];
+
+fn area_de_fondo(a: D2D_RECT_F, aire: f32) -> D2D_RECT_F {
+    rect(a.left - aire, a.top - aire, a.right + aire, a.bottom + aire)
 }
 
 pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
@@ -393,12 +629,19 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
         _ => None,
     };
     if l.app.completa {
-        let area = rect(0.0, 0.0, ancho, alto);
+        let arriba = if l.app.recortando { l.px(64.0) } else { 0.0 };
+        let aire = if l.app.recortando { l.px(16.0) } else { 0.0 };
+        let area = rect(aire, arriba + aire, ancho - aire, alto - aire);
+        if l.app.recortando {
+            l.g.caja(area_de_fondo(area, aire), 0.0, FONDO_RECORTE);
+        }
         l.archivo(area);
         if let Some(m) = &mensaje {
             centro(&mut l, m, area);
         }
-        if l.app.controles_visibles() {
+        if l.app.recortando {
+            l.barra_recorte(ancho / 2.0, arriba / 2.0);
+        } else if l.app.controles_visibles() {
             l.flotante(ancho, alto);
         }
     } else {
@@ -408,23 +651,42 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
         let lado = if l.app.paneles && !vacio && ancho >= l.px(600.0) { l.px(264.0) } else { 0.0 };
         let barra = if video { l.px(44.0) } else { 0.0 };
         let m = l.px(8.0);
-        let area = rect(lado + m, cabeza + m, ancho - m, alto - pie - barra - m);
+        let info = if l.app.info && l.app.archivo.is_some() && ancho - lado >= l.px(600.0) { l.px(280.0) } else { 0.0 };
+        let derecha = if info > 0.0 { ancho - info - m } else { ancho };
+        let hueco = if l.app.recortando { l.px(56.0) } else { 0.0 };
+        let aire = if l.app.recortando { m } else { 0.0 };
+        let area = rect(lado + m + aire, cabeza + m + aire, derecha - m - aire, alto - pie - barra - m - hueco - aire);
+        if l.app.recortando {
+            l.g.caja(area_de_fondo(area, aire), l.px(14.0), FONDO_RECORTE);
+        }
         l.archivo(area);
+        if l.app.recortando {
+            l.barra_recorte((area.left + area.right) / 2.0, area.bottom + aire + hueco / 2.0);
+        }
         if let Some(t) = &mensaje {
             centro(&mut l, t, area);
+        }
+        if !l.app.recortando {
+            l.flechas(area);
         }
         l.superior(ancho, cabeza);
         if lado > 0.0 {
             l.lateral(lado, cabeza, alto - pie);
         }
         if video {
-            let caja = rect(lado + m, alto - pie - barra, ancho - m, alto - pie);
+            let caja = rect(lado + m, alto - pie - barra, derecha - m, alto - pie);
             l.panel(caja, l.px(14.0));
             l.reproduccion(caja.left, caja.right, alto - pie - barra / 2.0);
+        }
+        if info > 0.0 {
+            l.informacion(rect(derecha, cabeza, ancho - m, alto - pie));
         }
         if !vacio {
             l.estado(ancho, alto - pie, alto);
         }
+    }
+    if l.app.recortando && l.app.menu_proporcion {
+        l.menu_proporciones();
     }
     l.g.terminar();
 }

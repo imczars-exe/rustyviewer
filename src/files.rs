@@ -111,6 +111,22 @@ pub struct Textos {
     pub de: &'static str,
     pub arrastra: &'static str,
     pub no_abre: &'static str,
+    pub info: &'static str,
+    pub nombre: &'static str,
+    pub fecha: &'static str,
+    pub medidas: &'static str,
+    pub peso: &'static str,
+    pub carpeta: &'static str,
+    pub copiar: &'static str,
+    pub ubicacion: &'static str,
+    pub eliminar: &'static str,
+    pub recorte: &'static str,
+    pub guardar: &'static str,
+    pub cancelar: &'static str,
+    pub libre: &'static str,
+    pub original: &'static str,
+    pub cuadrado: &'static str,
+    pub no_guarda: &'static str,
 }
 
 pub const INGLES: Textos = Textos {
@@ -119,6 +135,22 @@ pub const INGLES: Textos = Textos {
     de: "of",
     arrastra: "Drop a photo or video here",
     no_abre: "Windows can't open",
+    info: "Info",
+    nombre: "File name",
+    fecha: "Modified",
+    medidas: "Dimensions",
+    peso: "Size",
+    carpeta: "Folder",
+    copiar: "Copy path",
+    ubicacion: "Open location",
+    eliminar: "Move this file to the Recycle Bin?",
+    recorte: "crop",
+    guardar: "Save copy",
+    cancelar: "Cancel",
+    libre: "Freeform",
+    original: "Original",
+    cuadrado: "Square",
+    no_guarda: "The cropped copy could not be saved.",
 };
 
 pub const ESPANOL: Textos = Textos {
@@ -127,6 +159,22 @@ pub const ESPANOL: Textos = Textos {
     de: "de",
     arrastra: "Arrastra aquí una foto o un video",
     no_abre: "Windows no puede abrir",
+    info: "Información",
+    nombre: "Nombre",
+    fecha: "Modificado",
+    medidas: "Medidas",
+    peso: "Tamaño",
+    carpeta: "Carpeta",
+    copiar: "Copiar ruta",
+    ubicacion: "Abrir ubicación",
+    eliminar: "¿Mover este archivo a la Papelera?",
+    recorte: "recorte",
+    guardar: "Guardar copia",
+    cancelar: "Cancelar",
+    libre: "Libre",
+    original: "Original",
+    cuadrado: "Cuadrado",
+    no_guarda: "No se pudo guardar el recorte.",
 };
 
 /// "es", "es-419"… es español; cualquier otro código, inglés.
@@ -143,6 +191,100 @@ pub fn idioma_inicial(args: impl Iterator<Item = OsString>) -> &'static Textos {
         _ if unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x0A => &ESPANOL,
         _ => &INGLES,
     }
+}
+
+pub fn peso(b: u64) -> String {
+    if b >= 1 << 20 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b.div_ceil(1024)) }
+}
+
+/// "foto (recorte).png", sin pisar nada. Lo que Windows no sabe escribir sale en PNG.
+pub fn destino_recorte(origen: &Path, palabra: &str) -> PathBuf {
+    let base = origen.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = extension(origen);
+    let ext = if ["png", "jpg", "jpeg", "bmp", "tif", "tiff"].contains(&ext.as_str()) { ext.as_str() } else { "png" };
+    let mut n = 1;
+    loop {
+        let numero = if n == 1 { String::new() } else { format!(" {n}") };
+        let destino = origen.with_file_name(format!("{base} ({palabra}{numero}).{ext}"));
+        if !destino.exists() {
+            return destino;
+        }
+        n += 1;
+    }
+}
+
+/// Selección en fracciones (dos esquinas en cualquier orden) → x, y, ancho y alto en píxeles.
+pub fn en_pixeles(s: [f32; 4], ancho: u32, alto: u32) -> (u32, u32, u32, u32) {
+    let tramo = |a: f32, b: f32, total: u32| {
+        let ini = ((a.min(b).clamp(0.0, 1.0) * total as f32).round() as u32).min(total.saturating_sub(1));
+        let fin = ((a.max(b).clamp(0.0, 1.0) * total as f32).round() as u32).clamp(ini + 1, total.max(ini + 1));
+        (ini, fin - ini)
+    };
+    let ((x, w), (y, h)) = (tramo(s[0], s[2], ancho), tramo(s[1], s[3], alto));
+    (x, y, w, h)
+}
+
+/// Proporciones del menú, después de libre, original y cuadrado.
+pub const PROPORCIONES: [(u32, u32); 12] =
+    [(9, 16), (16, 9), (4, 5), (5, 4), (3, 4), (4, 3), (2, 3), (3, 2), (5, 7), (7, 5), (1, 2), (2, 1)];
+
+/// 800×600 → (4, 3).
+pub fn reducida(a: u32, b: u32) -> (u32, u32) {
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    (a / x.max(1), b / x.max(1))
+}
+
+/// La selección más grande, centrada, con ancho/alto = `r` (en fracciones de la foto).
+pub fn recorte_centrado(r: f32) -> [f32; 4] {
+    let (w, h) = (r.min(1.0), (1.0 / r).min(1.0));
+    [(1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0]
+}
+
+/// Mueve (`asa` = 0,0) o estira la selección `s` = [x0, y0, x1, y1] desde un borde o esquina
+/// (-1 izquierda/arriba, 1 derecha/abajo), sin salir de la foto. `r` fija ancho/alto.
+pub fn ajustar_recorte(s: [f32; 4], asa: (i8, i8), d: (f32, f32), r: Option<f32>) -> [f32; 4] {
+    const MIN: f32 = 0.04;
+    let [mut x0, mut y0, mut x1, mut y1] = s;
+    if asa == (0, 0) {
+        let (dx, dy) = (d.0.clamp(-x0, (1.0 - x1).max(-x0)), d.1.clamp(-y0, (1.0 - y1).max(-y0)));
+        return [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
+    }
+    match asa.0 {
+        -1 => x0 = (x0 + d.0).min(x1 - MIN).max(0.0),
+        1 => x1 = (x1 + d.0).max(x0 + MIN).min(1.0),
+        _ => {}
+    }
+    match asa.1 {
+        -1 => y0 = (y0 + d.1).min(y1 - MIN).max(0.0),
+        1 => y1 = (y1 + d.1).max(y0 + MIN).min(1.0),
+        _ => {}
+    }
+    let Some(r) = r else { return [x0, y0, x1, y1] };
+    // El lado opuesto no se mueve; en un borde, el otro eje se reparte alrededor del centro.
+    let (cx, cy) = ((s[0] + s[2]) / 2.0, (s[1] + s[3]) / 2.0);
+    let hueco = |lado: i8, a: f32, b: f32, c: f32| match lado {
+        -1 => b,
+        1 => 1.0 - a,
+        _ => 2.0 * c.min(1.0 - c),
+    };
+    let (max_w, max_h) = (hueco(asa.0, s[0], s[2], cx), hueco(asa.1, s[1], s[3], cy));
+    let pedido = match asa {
+        (_, 0) => x1 - x0,
+        (0, _) => (y1 - y0) * r,
+        _ => (x1 - x0).max((y1 - y0) * r),
+    };
+    let w = pedido.min(max_w).min(max_h * r);
+    let h = w / r;
+    let tramo = |lado: i8, a: f32, b: f32, c: f32, largo: f32| match lado {
+        -1 => (b - largo, b),
+        1 => (a, a + largo),
+        _ => (c - largo / 2.0, c + largo / 2.0),
+    };
+    let ((x0, x1), (y0, y1)) = (tramo(asa.0, s[0], s[2], cx, w), tramo(asa.1, s[1], s[3], cy, h));
+    [x0, y0, x1, y1]
 }
 
 pub fn reloj(segundos: f64) -> String {
@@ -272,6 +414,25 @@ mod tests {
         let archivo = |a: &[&str]| archivo_de(a.iter().map(OsString::from));
         assert_eq!(archivo(&["--theme", "dark", "--lang", "es"]), None);
         assert_eq!(archivo(&["--theme", "dark", "--otra", "a.png"]), Some("a.png".into()));
+    }
+
+    #[test]
+    fn recorte_en_pixeles_y_nombre_de_la_copia() {
+        assert_eq!(en_pixeles([0.75, 1.5, 0.25, 0.5], 800, 600), (200, 300, 400, 300));
+        assert_eq!(en_pixeles([1.0, 0.0, 1.0, 0.0], 800, 600), (799, 0, 1, 1));
+        assert_eq!(destino_recorte(Path::new("no-existe/a.webp"), "crop"), Path::new("no-existe/a (crop).png"));
+        assert_eq!(destino_recorte(Path::new("no-existe/a.JPG"), "crop"), Path::new("no-existe/a (crop).jpg"));
+    }
+
+    #[test]
+    fn marco_del_recorte() {
+        let todo = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(ajustar_recorte(todo, (-1, -1), (0.25, 0.5), None), [0.25, 0.5, 1.0, 1.0]);
+        assert_eq!(ajustar_recorte([0.25, 0.25, 0.75, 0.75], (0, 0), (9.0, -9.0), None), [0.5, 0.0, 1.0, 0.5]);
+        assert_eq!(recorte_centrado(0.5), [0.25, 0.0, 0.75, 1.0]);
+        // Con proporción fija sigue dentro de la foto y conserva la forma.
+        assert_eq!(ajustar_recorte(todo, (1, 1), (-0.5, -0.75), Some(1.0)), [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(ajustar_recorte([0.25, 0.0, 0.75, 0.5], (1, 0), (0.25, 0.0), Some(1.0)), [0.25, 0.0, 0.75, 0.5]);
     }
 
     #[test]

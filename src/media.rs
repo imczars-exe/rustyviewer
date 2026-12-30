@@ -1,9 +1,10 @@
 //! Fotos (WIC), video (Media Foundation) y miniaturas (las del Explorador).
 
+use crate::files;
 use crate::gfx::Gfx;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -88,6 +89,66 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
             });
         let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
         Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro })
+    }
+}
+
+/// Guarda en `destino` el trozo `zona` de `origen` (en fracciones de la imagen ya girada).
+/// Si `destino` existe (puede ser el propio original), solo se sustituye cuando la copia está entera.
+pub fn guardar_recorte(origen: &Path, destino: &Path, giro: f32, zona: [f32; 4]) -> std::io::Result<()> {
+    let mut aparte = destino.as_os_str().to_owned();
+    aparte.push(".tmp");
+    let aparte = PathBuf::from(aparte);
+    let hecho = escribir_recorte(origen, &aparte, &files::extension(destino), giro, zona)
+        .map_err(std::io::Error::other)
+        .and_then(|()| std::fs::rename(&aparte, destino));
+    if hecho.is_err() {
+        let _ = std::fs::remove_file(&aparte);
+    }
+    hecho
+}
+
+// shortcut: la copia no lleva los metadatos (EXIF, perfil de color) y el JPG usa la calidad de Windows.
+fn escribir_recorte(origen: &Path, destino: &Path, ext: &str, giro: f32, zona: [f32; 4]) -> Result<()> {
+    let wic = fabrica()?;
+    // SAFETY: decodificación y codificación con objetos locales.
+    unsafe {
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(origen), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        // Entera en memoria: girar leyendo del archivo es lentísimo.
+        let mut imagen: IWICBitmapSource = wic.CreateBitmapFromSource(&dec.GetFrame(0)?, WICBitmapCacheOnLoad)?.cast()?;
+        let vueltas = (giro / 90.0).round() as i32 % 4;
+        if vueltas != 0 {
+            let girador = wic.CreateBitmapFlipRotator()?;
+            let cuanto = [WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270];
+            girador.Initialize(&imagen, cuanto[vueltas as usize - 1])?;
+            imagen = girador.cast()?;
+        }
+        let (mut ancho, mut alto) = (0, 0);
+        imagen.GetSize(&mut ancho, &mut alto)?;
+        let (x, y, w, h) = files::en_pixeles(zona, ancho, alto);
+        let trozo = wic.CreateBitmapClipper()?;
+        trozo.Initialize(&imagen, &WICRect { X: x as i32, Y: y as i32, Width: w as i32, Height: h as i32 })?;
+
+        let (contenedor, mut pixel) = match ext {
+            "jpg" | "jpeg" => (GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR),
+            "bmp" => (GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR),
+            "tif" | "tiff" => (GUID_ContainerFormatTiff, GUID_WICPixelFormat32bppBGRA),
+            _ => (GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA),
+        };
+        let flujo = wic.CreateStream()?;
+        flujo.InitializeFromFilename(&HSTRING::from(destino), GENERIC_WRITE.0)?;
+        let codificador = wic.CreateEncoder(&contenedor, std::ptr::null())?;
+        codificador.Initialize(&flujo, WICBitmapEncoderNoCache)?;
+        let mut cuadro = None;
+        codificador.CreateNewFrame(&mut cuadro, std::ptr::null_mut())?;
+        let cuadro = cuadro.ok_or_else(Error::empty)?;
+        cuadro.Initialize(None)?;
+        cuadro.SetSize(w, h)?;
+        cuadro.SetPixelFormat(&mut pixel)?;
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(&trozo, &pixel, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        cuadro.WriteSource(&conv, std::ptr::null())?;
+        cuadro.Commit()?;
+        codificador.Commit()
     }
 }
 
@@ -318,6 +379,30 @@ pub fn hilo_miniaturas(ventana: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guardar_encima_del_original_no_lo_destruye() {
+        use windows::Win32::System::Com::*;
+        // SAFETY: COM para el hilo de la prueba.
+        unsafe { _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let ruta = std::env::temp_dir().join(format!("rustyviewer-prueba-{}.bmp", std::process::id()));
+        // BMP de 4×4 y 24 bits.
+        let mut bmp = vec![0u8; 54 + 48];
+        bmp[..2].copy_from_slice(b"BM");
+        for (i, v) in [(2, 102u32), (10, 54), (14, 40), (18, 4), (22, 4), (26, 1 | 24 << 16), (34, 48)] {
+            bmp[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&ruta, &bmp).unwrap();
+        super::guardar_recorte(&ruta, &ruta, 0.0, [0.0, 0.0, 0.5, 0.5]).unwrap();
+        let nuevo = std::fs::read(&ruta).unwrap();
+        assert_eq!(nuevo[18..26], [2, 0, 0, 0, 2, 0, 0, 0]);
+        // Un origen ilegible no toca el destino.
+        let roto = ruta.with_extension("roto");
+        std::fs::write(&roto, b"nada").unwrap();
+        assert!(super::guardar_recorte(&roto, &ruta, 0.0, [0.0, 0.0, 1.0, 1.0]).is_err());
+        assert_eq!(std::fs::read(&ruta).unwrap(), nuevo);
+        _ = (std::fs::remove_file(&ruta), std::fs::remove_file(&roto));
+    }
+
     #[test]
     fn un_cuadro_fuera_del_lienzo_no_se_sale() {
         assert_eq!(super::recorte(100, 2, 4), (4, 0));
