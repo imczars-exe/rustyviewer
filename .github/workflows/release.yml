@@ -1,0 +1,24 @@
+# Pushing a vX.Y.Z tag builds, packages and publishes the release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: python licencias.py
+      - name: Package and release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "rustyviewer-$($env:GITHUB_REF_NAME.TrimStart('v'))-x64.zip"
+          Compress-Archive -LiteralPath target\release\rustyviewer.exe, LICENSE, LICENCIAS-RUST.txt -DestinationPath $zip
+          "sha256: $((Get-FileHash $zip).Hash.ToLower())  bytes: $((Get-Item $zip).Length)"
+          gh release create $env:GITHUB_REF_NAME $zip --title $env:GITHUB_REF_NAME --generate-notes

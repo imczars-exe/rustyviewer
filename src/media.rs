@@ -1,0 +1,311 @@
+//! Fotos (WIC), video (Media Foundation) y miniaturas (las del Explorador).
+
+use crate::gfx::Gfx;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::{BSTR, Error, HSTRING, Interface, PCWSTR, Result, w};
+use windows_core::implement;
+
+/// Memoria máxima para los cuadros de un GIF animado.
+const MAX_GIF: usize = 256 << 20;
+
+pub struct Foto {
+    /// Cuadros y su duración en ms (una foto normal tiene uno).
+    pub cuadros: Vec<(ID2D1Bitmap1, u32)>,
+    pub ancho: u32,
+    pub alto: u32,
+    /// Giro que indica la cámara (EXIF).
+    pub giro: f32,
+}
+
+fn fabrica() -> Result<IWICImagingFactory> {
+    // SAFETY: COM ya está iniciado en el hilo que llama.
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+unsafe fn numero(lector: &IWICMetadataQueryReader, nombre: PCWSTR) -> Option<u32> {
+    let mut v = PROPVARIANT::default();
+    // SAFETY: `v` es una salida local; se libera sola.
+    unsafe { lector.GetMetadataByName(nombre, &mut v).ok()? };
+    u32::try_from(&v).ok()
+}
+
+/// Convierte a BGRA premultiplicado, reduciendo si algún lado pasa de `maximo`.
+unsafe fn pixeles(wic: &IWICImagingFactory, origen: &IWICBitmapSource, maximo: u32) -> Result<(u32, u32, Vec<u8>)> {
+    // SAFETY: objetos WIC locales; el búfer se dimensiona con el tamaño que devuelven.
+    unsafe {
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(origen, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut ancho, mut alto) = (0, 0);
+        conv.GetSize(&mut ancho, &mut alto)?;
+        let mut fuente: IWICBitmapSource = conv.cast()?;
+        if ancho.max(alto) > maximo {
+            let e = maximo as f64 / ancho.max(alto) as f64;
+            (ancho, alto) = (((ancho as f64 * e) as u32).max(1), ((alto as f64 * e) as u32).max(1));
+            let escala = wic.CreateBitmapScaler()?;
+            escala.Initialize(&fuente, ancho, alto, WICBitmapInterpolationModeFant)?;
+            fuente = escala.cast()?;
+        }
+        let bytes = (ancho as usize).checked_mul(alto as usize).and_then(|n| n.checked_mul(4)).filter(|&n| n <= 1 << 30);
+        let mut bgra = vec![0; bytes.ok_or_else(Error::empty)?];
+        fuente.CopyPixels(std::ptr::null(), ancho * 4, &mut bgra)?;
+        Ok((ancho, alto, bgra))
+    }
+}
+
+pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
+    let wic = fabrica()?;
+    // SAFETY: decodificación con objetos locales.
+    unsafe {
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let cuantos = dec.GetFrameCount()?;
+        if cuantos > 1 && dec.GetContainerFormat()? == GUID_ContainerFormatGif {
+            return gif(gfx, &wic, &dec, cuantos);
+        }
+        let cuadro = dec.GetFrame(0)?;
+        let giro = cuadro
+            .GetMetadataQueryReader()
+            .ok()
+            .and_then(|m| numero(&m, w!("System.Photo.Orientation")))
+            .map_or(0.0, |o| match o {
+                3 => 180.0,
+                6 => 90.0,
+                8 => 270.0,
+                _ => 0.0,
+            });
+        let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
+        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro })
+    }
+}
+
+/// Cada cuadro de un GIF es un parche sobre los anteriores: hay que componerlos.
+unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuantos: u32) -> Result<Foto> {
+    // SAFETY: lectura de cuadros y metadatos con objetos locales.
+    unsafe {
+        let global = dec.GetMetadataQueryReader()?;
+        let ancho = numero(&global, w!("/logscrdesc/Width")).unwrap_or(0).min(gfx.lado_maximo()) as usize;
+        let alto = numero(&global, w!("/logscrdesc/Height")).unwrap_or(0).min(gfx.lado_maximo()) as usize;
+        if ancho == 0 || alto == 0 {
+            return Err(Error::empty());
+        }
+        let mut lienzo = vec![0u8; ancho * alto * 4];
+        let mut cuadros = Vec::new();
+        for i in 0..cuantos {
+            let cuadro = dec.GetFrame(i)?;
+            let meta = cuadro.GetMetadataQueryReader()?;
+            let x = numero(&meta, w!("/imgdesc/Left")).unwrap_or(0) as usize;
+            let y = numero(&meta, w!("/imgdesc/Top")).unwrap_or(0) as usize;
+            let espera = numero(&meta, w!("/grctlext/Delay")).unwrap_or(10) * 10;
+            let descarte = numero(&meta, w!("/grctlext/Disposal")).unwrap_or(0);
+            let (w, h, parche) = pixeles(wic, &cuadro.cast()?, gfx.lado_maximo())?;
+            let previo = (descarte == 3).then(|| lienzo.clone());
+            let (w, h) = (w as usize, h as usize);
+            let columnas = w.min(ancho.saturating_sub(x));
+            for fila in 0..h.min(alto.saturating_sub(y)) {
+                let destino = &mut lienzo[((y + fila) * ancho + x) * 4..][..columnas * 4];
+                for (d, o) in destino.chunks_exact_mut(4).zip(parche[fila * w * 4..].chunks_exact(4)) {
+                    if o[3] != 0 {
+                        d.copy_from_slice(o);
+                    }
+                }
+            }
+            // Los navegadores tratan las esperas casi nulas como 100 ms.
+            cuadros.push((gfx.bitmap(ancho as u32, alto as u32, &lienzo)?, if espera < 20 { 100 } else { espera }));
+            if (cuadros.len() + 1) * lienzo.len() > MAX_GIF {
+                break;
+            }
+            if descarte == 2 {
+                for fila in 0..h.min(alto.saturating_sub(y)) {
+                    lienzo[((y + fila) * ancho + x) * 4..][..columnas * 4].fill(0);
+                }
+            } else if let Some(p) = previo {
+                lienzo = p;
+            }
+        }
+        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0 })
+    }
+}
+
+/// Mensaje que avisa a la ventana de un evento del video.
+pub const WM_VIDEO: u32 = 0x8001;
+
+#[implement(IMFMediaEngineNotify)]
+struct Aviso {
+    ventana: isize,
+    serie: isize,
+}
+
+impl IMFMediaEngineNotify_Impl for Aviso_Impl {
+    fn EventNotify(&self, evento: u32, _: usize, _: u32) -> Result<()> {
+        // SAFETY: PostMessage es seguro desde cualquier hilo.
+        unsafe { PostMessageW(Some(HWND(self.ventana as *mut _)), WM_VIDEO, WPARAM(evento as usize), LPARAM(self.serie)) }
+    }
+}
+
+pub struct Video {
+    pub motor: IMFMediaEngineEx,
+    cuadro: Option<(ID3D11Texture2D, ID2D1Bitmap1, u32, u32)>,
+    ultimo: i64,
+    /// Distingue los avisos de este video de los del anterior.
+    pub serie: isize,
+}
+
+impl Video {
+    pub fn abrir(gfx: &Gfx, ventana: HWND, ruta: &Path, serie: isize, volumen: f64, silencio: bool) -> Result<Self> {
+        static INICIO: std::sync::Once = std::sync::Once::new();
+        // Media Foundation solo se arranca al abrir el primer video: las fotos no lo pagan.
+        // SAFETY: inicialización única; el resto son objetos COM locales.
+        unsafe {
+            INICIO.call_once(|| {
+                let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            });
+            let (mut ficha, mut gestor) = (0, None);
+            MFCreateDXGIDeviceManager(&mut ficha, &mut gestor)?;
+            let gestor = gestor.ok_or_else(Error::empty)?;
+            gestor.ResetDevice(&gfx.d3d, ficha)?;
+            let mut atributos = None;
+            MFCreateAttributes(&mut atributos, 3)?;
+            let atributos = atributos.ok_or_else(Error::empty)?;
+            let aviso: IMFMediaEngineNotify = Aviso { ventana: ventana.0 as isize, serie }.into();
+            atributos.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &aviso)?;
+            atributos.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gestor)?;
+            atributos.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            let fabrica: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let motor: IMFMediaEngineEx = fabrica.CreateInstance(0, &atributos)?.cast()?;
+            motor.SetVolume(volumen)?;
+            motor.SetMuted(silencio)?;
+            motor.SetAutoPlay(true)?;
+            motor.SetSource(&BSTR::from(ruta.to_string_lossy().as_ref()))?;
+            Ok(Self { motor, cuadro: None, ultimo: -1, serie })
+        }
+    }
+
+    pub fn reproduciendo(&self) -> bool {
+        // SAFETY: consultas al motor.
+        unsafe { !self.motor.IsPaused().as_bool() && !self.motor.IsEnded().as_bool() }
+    }
+
+    pub fn medidas(&self) -> (u32, u32) {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: salidas locales.
+        unsafe {
+            let _ = self.motor.GetNativeVideoSize(Some(&mut w), Some(&mut h));
+        }
+        (w, h)
+    }
+
+    pub fn hay_cuadro_nuevo(&mut self) -> bool {
+        // SAFETY: consulta al motor.
+        let t = unsafe { self.motor.OnVideoStreamTick() }.unwrap_or(0);
+        let nuevo = t > 0 && t != self.ultimo;
+        if nuevo {
+            self.ultimo = t;
+        }
+        nuevo
+    }
+
+    /// El cuadro actual como imagen de Direct2D.
+    pub fn cuadro(&mut self, gfx: &Gfx) -> Option<ID2D1Bitmap1> {
+        let (w, h) = self.medidas();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        // SAFETY: textura y bitmap propios, del tamaño del video.
+        unsafe {
+            if self.cuadro.as_ref().is_none_or(|c| (c.2, c.3) != (w, h)) {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut textura = None;
+                gfx.d3d.CreateTexture2D(&desc, None, Some(&mut textura)).ok()?;
+                let textura = textura?;
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let superficie: IDXGISurface = textura.cast().ok()?;
+                let bmp = gfx.ctx.CreateBitmapFromDxgiSurface(&superficie, Some(&props)).ok()?;
+                self.cuadro = Some((textura, bmp, w, h));
+            }
+            let (textura, bmp, ..) = self.cuadro.as_ref()?;
+            let destino = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+            self.motor.TransferVideoFrame(textura, None, &destino, None).ok()?;
+            Some(bmp.clone())
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        // SAFETY: detiene el sonido y libera los hilos del motor.
+        unsafe {
+            let _ = self.motor.Shutdown();
+        }
+    }
+}
+
+pub const WM_MINIATURA: u32 = 0x8002;
+pub type Miniatura = (PathBuf, u32, u32, Vec<u8>);
+
+/// Pide al Explorador la miniatura (usa su misma caché, sirve para fotos y videos).
+unsafe fn miniatura(wic: &IWICImagingFactory, ruta: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    // SAFETY: objetos locales; el HBITMAP se libera siempre.
+    unsafe {
+        let elemento: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(ruta), None)?;
+        let hbm = elemento.GetImage(SIZE { cx: 96, cy: 96 }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
+        let r = wic
+            .CreateBitmapFromHBITMAP(hbm, HPALETTE::default(), WICBitmapIgnoreAlpha)
+            .and_then(|b| pixeles(wic, &b.cast()?, 256));
+        let _ = DeleteObject(hbm.into());
+        r
+    }
+}
+
+/// Hilo que genera miniaturas sin frenar la ventana.
+pub fn hilo_miniaturas(ventana: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<Miniatura>) {
+    let (pedir, pedidos) = mpsc::channel::<PathBuf>();
+    let (dar, hechas) = mpsc::channel();
+    let ventana = ventana.0 as isize;
+    std::thread::spawn(move || {
+        // SAFETY: COM propio de este hilo.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let Ok(wic) = fabrica() else { return };
+        for ruta in pedidos {
+            // SAFETY: ver `miniatura`. Si falla queda el icono genérico.
+            if let Ok((w, h, bgra)) = unsafe { miniatura(&wic, &ruta) } {
+                if dar.send((ruta, w, h, bgra)).is_err() {
+                    break;
+                }
+                // SAFETY: PostMessage es seguro desde cualquier hilo.
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(ventana as *mut _)), WM_MINIATURA, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+    (pedir, hechas)
+}
