@@ -92,6 +92,12 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
 }
 
 /// Cada cuadro de un GIF es un parche sobre los anteriores: hay que componerlos.
+/// Inicio y ancho visibles de un cuadro: un GIF mal formado puede ponerlo fuera del lienzo.
+fn recorte(x: usize, w: usize, ancho: usize) -> (usize, usize) {
+    let x = x.min(ancho);
+    (x, w.min(ancho - x))
+}
+
 unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuantos: u32) -> Result<Foto> {
     // SAFETY: lectura de cuadros y metadatos con objetos locales.
     unsafe {
@@ -113,7 +119,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
             let (w, h, parche) = pixeles(wic, &cuadro.cast()?, gfx.lado_maximo())?;
             let previo = (descarte == 3).then(|| lienzo.clone());
             let (w, h) = (w as usize, h as usize);
-            let columnas = w.min(ancho.saturating_sub(x));
+            let (x, columnas) = recorte(x, w, ancho);
             for fila in 0..h.min(alto.saturating_sub(y)) {
                 let destino = &mut lienzo[((y + fila) * ancho + x) * 4..][..columnas * 4];
                 for (d, o) in destino.chunks_exact_mut(4).zip(parche[fila * w * 4..].chunks_exact(4)) {
@@ -308,4 +314,13 @@ pub fn hilo_miniaturas(ventana: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<
         }
     });
     (pedir, hechas)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn un_cuadro_fuera_del_lienzo_no_se_sale() {
+        assert_eq!(super::recorte(100, 2, 4), (4, 0));
+        assert_eq!(super::recorte(3, 2, 4), (3, 1));
+    }
 }
