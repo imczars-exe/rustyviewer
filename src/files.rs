@@ -387,6 +387,12 @@ impl Aspecto {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn el_exe_declara_la_version_del_paquete() {
+        let rc = include_str!("../assets/app.rc");
+        assert!(rc.contains(concat!("\"FileVersion\", \"", env!("CARGO_PKG_VERSION"), "\"")));
+    }
+
     use super::*;
 
     #[test]
