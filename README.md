@@ -16,18 +16,6 @@ Community project, not official.
 - Speaks Spanish or English, following rustyfiles' language (or Windows' when there is none).
 - No external libraries: uses Windows' WIC, Direct2D and Media Foundation.
 
-## Speed
-
-Time until the photo is on screen (Windows 11, median of 5 launches):
-
-| Photo | rustyviewer | Windows Photos |
-|---|---|---|
-| 800×600 PNG | **0.28 s** | 1.15 s |
-| 4K PNG (17 MB) | **0.58 s** | 1.12 s |
-| 12 MP JPG | **0.38 s** | 1.13 s |
-| 24 MP JPG | **0.47 s** | 1.08 s |
-| 48 MP JPG | **0.68 s** | 1.06 s |
-
 ## Build
 
 Needs Rust with MSVC. From a short path:
