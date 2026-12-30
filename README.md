@@ -7,8 +7,8 @@ Community project, not official.
 
 ## Features
 
-- Formats: JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM.
-- Plays animated GIF and WebP. WebP needs Microsoft's free WebP extension.
+- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, MP4, MKV, MOV, AVI and WebM.
+- Plays animated GIF, WebP and AVIF. WebP and AVIF need Microsoft's free WebP, HEIF and AV1 extensions; AVIF is shown without transparency.
 - Folder list with thumbnails, clickable path and back/forward like File Explorer.
 - Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
