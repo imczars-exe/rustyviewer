@@ -1,5 +1,7 @@
 # rustyviewer
 
+**⚡ Opens a photo about 4× faster than Windows Photos.**
+
 A small, fast photo and video viewer for Windows that follows the look of [rustyfiles](https://github.com/gelenmedya/rustyfiles).
 Community project, not official.
 
@@ -13,6 +15,14 @@ Community project, not official.
 - Follows rustyfiles' theme, colours, font and text size (`look.json`).
 - Speaks Spanish or English, following rustyfiles' language (or Windows' when there is none).
 - No external libraries: uses Windows' WIC, Direct2D and Media Foundation.
+
+## Speed
+
+| Time until the photo is on screen | rustyviewer | Windows Photos |
+|---|---|---|
+| Median of 5 launches | **0.32 s** | 1.21 s |
+
+One 800×600 PNG on one Windows 11 PC, timed by watching the screen. Both apps had been used before (not a cold boot). Your numbers will vary.
 
 ## Build
 
