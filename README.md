@@ -7,12 +7,14 @@ Community project, not official.
 
 ## Features
 
-- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, MP4, MKV, MOV, AVI and WebM.
+- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, MP4, MKV, MOV, AVI and WebM.
 - Plays animated GIF, WebP and AVIF. WebP and AVIF need Microsoft's free WebP, HEIF and AV1 extensions; AVIF is shown without transparency.
 - Folder list with thumbnails, clickable path and back/forward like File Explorer.
 - Esc closes the app, or only the open file when the folder list is showing; in crop mode or fullscreen it leaves that first.
 - Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
+- Rename (F2), copy (Ctrl+C) and save a rotation (Ctrl+S).
+- Slideshow (F5); video repeat (L) and speed; the volume is remembered.
 - Arrows wrap around at both ends of the folder.
 - Remembers full screen; the right-click menu can register it as your default viewer.
 - Opens your Pictures folder when started without a file.

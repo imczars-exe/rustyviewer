@@ -29,6 +29,10 @@ const MAXIMIZAR: char = '\u{E922}';
 const RESTAURAR: char = '\u{E923}';
 const CERRAR: char = '\u{E8BB}';
 const INFO: char = '\u{E946}';
+const REPETIR: char = '\u{E8EE}';
+const NOMBRE: char = '\u{E8AC}';
+const GUARDAR_GIRO: char = '\u{E74E}';
+const PRESENTAR: char = '\u{E786}';
 const RECORTAR: char = '\u{E7A8}';
 const COMPARTIR: char = '\u{E72D}';
 const COPIAR: char = '\u{E8C8}';
@@ -50,6 +54,9 @@ pub enum Opcion {
     Fondo,
     Eliminar,
     Predeterminado,
+    Renombrar,
+    GuardarGiro,
+    Presentacion,
 }
 
 #[derive(Clone)]
@@ -81,6 +88,8 @@ pub enum Zona {
     Elegir,
     AhoraNo,
     Pausa,
+    Repetir,
+    Velocidad,
     Silencio,
     Volumen,
     Tiempo,
@@ -586,8 +595,16 @@ impl Lienzo<'_> {
         self.app.area_volumen = Some(rect(va - self.px(40.0), y - self.px(16.0), x1, y + self.px(16.0)));
         let h = self.px(12.0);
         self.texto(&reloj(t), 12.0, rect(x0 + self.px(48.0), y - h, x0 + self.px(100.0), y + h), a.tenue, Alinear::Izquierda);
-        self.texto(&reloj(d), 12.0, rect(x1 - self.px(204.0), y - h, x1 - self.px(152.0), y + h), a.tenue, Alinear::Derecha);
-        let (ta, tb) = (x0 + self.px(100.0), x1 - self.px(212.0));
+        self.texto(&reloj(d), 12.0, rect(x1 - self.px(284.0), y - h, x1 - self.px(232.0), y + h), a.tenue, Alinear::Derecha);
+        let repetir = if self.app.repetir { a.acento } else { a.tenue };
+        self.boton(x1 - self.px(208.0), y, REPETIR, Zona::Repetir, repetir);
+        let caja = rect(x1 - self.px(188.0), y - self.px(14.0), x1 - self.px(146.0), y + self.px(14.0));
+        if self.zona(caja, Zona::Velocidad) {
+            self.g.caja(caja, self.px(6.0), a.elegido);
+        }
+        let rapidez = format!("{}×", self.app.velocidad);
+        self.texto(&rapidez, 12.0, caja, a.texto, Alinear::Centro);
+        let (ta, tb) = (x0 + self.px(100.0), x1 - self.px(292.0));
         if tb > ta {
             let f = if d.is_finite() && d > 0.0 { (t / d).clamp(0.0, 1.0) as f32 } else { 0.0 };
             self.deslizador(ta, tb, y, f);
@@ -641,6 +658,39 @@ impl Lienzo<'_> {
         }
     }
 
+    /// La tarjeta para cambiar el nombre, centrada donde va la foto.
+    fn renombrando(&mut self) {
+        let Some(c) = &self.app.nombre_nuevo else { return };
+        let (todo, completo) = (c.todo, c.texto());
+        let antes: String = c.letras[..c.cursor].iter().collect();
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let ext = self.app.archivo.as_ref().map(|p| format!(".{}", extension(p))).unwrap_or_default();
+        let m = self.app.area_media;
+        let (medio, y) = ((m.left + m.right) / 2.0, (m.top + m.bottom) / 2.0);
+        let caja = rect(medio - self.px(220.0), y - self.px(52.0), medio + self.px(220.0), y + self.px(52.0));
+        self.panel(caja, self.px(12.0));
+        self.zona(caja, Zona::Nada);
+        self.texto(t.renombrar, 13.0, rect(caja.left + self.px(16.0), caja.top + self.px(12.0), caja.right, caja.top + self.px(36.0)), a.texto, Alinear::Izquierda);
+        let campo = rect(caja.left + self.px(16.0), caja.top + self.px(48.0), caja.right - self.px(76.0), caja.top + self.px(84.0));
+        self.g.contorno(campo, self.px(8.0), a.acento, 1.0);
+        self.texto(&ext, 13.0, rect(campo.right + self.px(8.0), campo.top, caja.right - self.px(8.0), campo.bottom), a.tenue, Alinear::Izquierda);
+        let medida = 13.0 * self.app.escala * self.app.aspecto.escala_texto;
+        let (x0, x1) = (campo.left + self.px(10.0), campo.right - self.px(10.0));
+        let hasta = self.g.ancho_texto(&antes, &self.app.aspecto.letra, medida);
+        // Un nombre largo se corre para que el cursor siempre se vea.
+        let corre = (hasta - (x1 - x0)).max(0.0);
+        self.g.recortar(rect(x0, campo.top, x1 + 2.0, campo.bottom));
+        if todo {
+            let ancho = self.g.ancho_texto(&completo, &self.app.aspecto.letra, medida);
+            self.g.caja(rect(x0, campo.top + self.px(8.0), x0 + ancho, campo.bottom - self.px(8.0)), 0.0, a.elegido);
+        }
+        self.texto(&completo, 13.0, rect(x0 - corre, campo.top, x0 + self.px(4000.0), campo.bottom), a.texto, Alinear::Izquierda);
+        let cursor = x0 + hasta - corre;
+        self.g.caja(rect(cursor, campo.top + self.px(9.0), cursor + 1.0, campo.bottom - self.px(9.0)), 0.0, a.texto);
+        self.g.soltar_recorte();
+    }
+
     /// El menú de clic derecho, donde se pulsó.
     fn menu_contextual(&mut self, ancho: f32, alto: f32) {
         let Some(punto) = self.app.menu else { return };
@@ -662,7 +712,13 @@ impl Lienzo<'_> {
             filas.push(Some((RECORTAR, t.recortar, Opcion::Recortar)));
             filas.push(Some((FOTO, t.fondo, Opcion::Fondo)));
         }
-        filas.extend([None, Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
+        if self.app.puede_guardar_giro() {
+            filas.push(Some((GUARDAR_GIRO, t.guardar_giro, Opcion::GuardarGiro)));
+        }
+        if self.app.archivos.len() > 1 {
+            filas.push(Some((PRESENTAR, t.presentacion, Opcion::Presentacion)));
+        }
+        filas.extend([None, Some((NOMBRE, t.renombrar, Opcion::Renombrar)), Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
         filas.extend([None, Some((AJUSTES, t.predeterminado, Opcion::Predeterminado))]);
         let (fila, raya, m) = (self.px(32.0), self.px(9.0), self.px(6.0));
         let h: f32 = filas.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>() + m * 2.0;
@@ -801,6 +857,7 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     if l.app.bienvenida && !l.app.completa && !l.app.recortando {
         l.bienvenida();
     }
+    l.renombrando();
     l.menu_contextual(ancho, alto);
     l.g.terminar();
 }

@@ -35,6 +35,8 @@ use windows::core::*;
 
 const ZOOM: f32 = 1.05; // tamaño de toda la interfaz
 const RELOJ: usize = 1;
+/// Temporizador de la presentación: una foto cada 4 s.
+const PASE: usize = 3;
 
 pub enum Contenido {
     Nada,
@@ -72,6 +74,12 @@ pub struct App {
     /// Fecha de modificación del archivo abierto, ya en el formato de Windows.
     pub fecha: String,
     pub completa: bool,
+    /// El campo de "Renombrar", mientras está abierto.
+    pub nombre_nuevo: Option<files::Campo>,
+    pub repetir: bool,
+    pub velocidad: f64,
+    /// En presentación: si fue ella la que puso la pantalla completa.
+    presentando: Option<bool>,
     /// El aviso de la primera vez sigue sin contestar.
     pub bienvenida: bool,
     pub maximizada: bool,
@@ -110,6 +118,9 @@ pub struct App {
 enum Accion {
     Minimizar,
     Predeterminado,
+    Renombrar,
+    GuardarGiro,
+    Presentar,
     Maximizar,
     Cerrar,
     Completa,
@@ -197,6 +208,36 @@ impl App {
     }
 
     /// Abre el menú de clic derecho si ahí está la foto o el video.
+    fn empezar_renombrar(&mut self) {
+        let Some(base) = self.archivo.as_ref().filter(|_| !self.recortando).and_then(|p| p.file_stem()) else { return };
+        self.nombre_nuevo = Some(files::Campo::new(&base.to_string_lossy()));
+        self.menu = None;
+    }
+
+    /// Solo se ofrece si el giro se puede escribir sin perder nada: nunca en formatos que no se guardan.
+    pub fn puede_guardar_giro(&self) -> bool {
+        self.giro != 0.0
+            && self.puede_recortar()
+            && self.archivo.as_ref().is_some_and(|p| ["jpg", "jpeg", "png", "bmp"].contains(&files::extension(p).as_str()))
+    }
+
+    fn alternar_repetir(&mut self) {
+        self.repetir = !self.repetir;
+        self.ajustar_video();
+    }
+
+    /// Repetición y velocidad del video abierto.
+    fn ajustar_video(&mut self) {
+        if let Contenido::Video(v) = &self.contenido {
+            // SAFETY: órdenes al motor de video.
+            unsafe {
+                let _ = v.motor.SetLoop(self.repetir);
+                let _ = v.motor.SetDefaultPlaybackRate(self.velocidad);
+                let _ = v.motor.SetPlaybackRate(self.velocidad);
+            }
+        }
+    }
+
     fn contestar_bienvenida(&mut self) {
         self.bienvenida = false;
         if let Some(marca) = files::marca("welcomed") {
@@ -267,6 +308,7 @@ impl App {
         self.contenido = Contenido::Nada;
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
         (self.recortando, self.seleccion, self.menu_proporcion, self.menu) = (false, None, false, None);
+        self.nombre_nuevo = None;
         let datos = std::fs::metadata(&ruta).ok();
         self.bytes = datos.as_ref().map(|m| m.len());
         self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
@@ -287,6 +329,7 @@ impl App {
             self.toca = Instant::now() + Duration::from_millis(f.cuadros[0].1.into());
             despertar(self.ventana, self.toca, self.serie);
         }
+        self.ajustar_video();
         let cambia_carpeta = self.explorando.is_some() || self.archivo.as_ref().and_then(|a| a.parent()) != ruta.parent();
         let titulo = format!("rustyviewer - {}", files::nombre(&ruta));
         self.archivo = Some(ruta);
@@ -449,6 +492,11 @@ impl App {
                 self.arrastre = Some(zona);
             }
             Zona::Pausa => self.pausar(),
+            Zona::Repetir => self.alternar_repetir(),
+            Zona::Velocidad => {
+                self.velocidad = files::otra_velocidad(self.velocidad);
+                self.ajustar_video();
+            }
             Zona::Info => self.info = !self.info,
             Zona::Copiar => return Some(Accion::Copiar),
             Zona::Ubicacion => return Some(Accion::Ubicacion),
@@ -469,6 +517,12 @@ impl App {
                     Opcion::Ubicacion => Some(Accion::Ubicacion),
                     Opcion::Fondo => Some(Accion::Fondo),
                     Opcion::Eliminar => Some(Accion::Eliminar),
+                    Opcion::GuardarGiro => Some(Accion::GuardarGiro),
+                    Opcion::Presentacion => Some(Accion::Presentar),
+                    Opcion::Renombrar => {
+                        self.empezar_renombrar();
+                        None
+                    }
                     Opcion::Predeterminado => Some(Accion::Predeterminado),
                     Opcion::Girar => {
                         self.girar();
@@ -505,6 +559,33 @@ impl App {
             Contenido::Video(v) => Some(unsafe { v.motor.GetCurrentTime() }),
             _ => None,
         };
+        if let Some(c) = &mut self.nombre_nuevo {
+            match t {
+                VK_RETURN => return Some(Accion::Renombrar),
+                VK_ESCAPE => self.nombre_nuevo = None,
+                VK_BACK => c.retroceso(),
+                VK_DELETE => c.suprimir(),
+                VK_LEFT => c.mover(c.cursor.saturating_sub(1)),
+                VK_RIGHT => c.mover(c.cursor + 1),
+                VK_HOME => c.mover(0),
+                VK_END => c.mover(usize::MAX),
+                // Las letras llegan por WM_CHAR.
+                _ => {}
+            }
+            return None;
+        }
+        // En presentación cualquier tecla la para.
+        if self.presentando.is_some() {
+            return Some(Accion::Presentar);
+        }
+        // SAFETY: consulta del teclado.
+        if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            return match t {
+                VK_C if self.archivo.is_some() => Some(Accion::CopiarArchivo),
+                VK_S if self.puede_guardar_giro() => Some(Accion::GuardarGiro),
+                _ => None,
+            };
+        }
         // Cualquier tecla cierra el menú; Esc no hace nada más.
         if self.menu.take().is_some() && t == VK_ESCAPE {
             return None;
@@ -530,6 +611,9 @@ impl App {
             VK_TAB => self.paneles = !self.paneles,
             VK_M => self.poner_volumen(self.volumen, !self.silencio),
             VK_R => self.girar(),
+            VK_F2 => self.empezar_renombrar(),
+            VK_F5 if self.archivos.len() > 1 => return Some(Accion::Presentar),
+            VK_L => self.alternar_repetir(),
             VK_C => self.alternar_recorte(),
             VK_RETURN if self.recortando => return Some(Accion::GuardarRecorte),
             VK_ESCAPE if self.menu_proporcion => self.menu_proporcion = false,
@@ -657,6 +741,9 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Accion::Completa => pantalla_completa(h),
             Accion::Eliminar => eliminar(h),
+            Accion::Renombrar => renombrar(h),
+            Accion::GuardarGiro => guardar_giro(h),
+            Accion::Presentar => presentar(h),
             Accion::GuardarRecorte => guardar_recorte(h),
             Accion::Copiar | Accion::Ubicacion => {
                 let Some(ruta) = con_estado(|e| e.app.archivo.clone()).flatten() else { return };
@@ -667,6 +754,94 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
 }
 
 /// Pregunta dónde guardar la selección, la guarda y la abre.
+unsafe fn renombrar(h: HWND) {
+    let error = con_estado(|e| {
+        let (de, campo) = (e.app.archivo.clone()?, e.app.nombre_nuevo.take()?);
+        let t = e.app.textos();
+        let Some(a) = files::renombrado(&de, &campo.texto()) else { return Some(t.no_renombra) };
+        if a == de {
+            return None;
+        }
+        // Un video abierto tiene el archivo cogido: se suelta antes.
+        e.app.contenido = Contenido::Nada;
+        let hecho = files::renombrar(&de, &a);
+        e.app.miniaturas.remove(&de);
+        e.app.releer_de(de.parent());
+        e.app.abrir(&mut e.gfx, if hecho.is_ok() { a } else { de });
+        e.app.releer();
+        hecho.err().map(|_| t.no_renombra)
+    })
+    .flatten();
+    if let Some(m) = error {
+        // SAFETY: cuadro de diálogo de la propia ventana, sin el estado prestado.
+        unsafe { MessageBoxW(Some(h), &HSTRING::from(m), w!("rustyviewer"), MB_OK | MB_ICONWARNING) };
+    }
+    repintar(h);
+}
+
+unsafe fn guardar_giro(h: HWND) {
+    let Some((ruta, propio, extra, t)) = con_estado(|e| {
+        let a = &e.app;
+        let Contenido::Foto(f) = &a.contenido else { return None };
+        a.puede_guardar_giro().then(|| Some((a.archivo.clone()?, f.giro, a.giro, a.textos())))?
+    })
+    .flatten() else {
+        return;
+    };
+    let total = (propio + extra) % 360.0;
+    // JPG: se apunta el giro, sin recomprimir. PNG y BMP no guardan orientación: se reescriben, sin pérdida.
+    let hecho = if matches!(files::extension(&ruta).as_str(), "jpg" | "jpeg") {
+        acciones::guardar_orientacion(&ruta, files::orientacion(total)).is_ok()
+    } else {
+        media::guardar_recorte(&ruta, &ruta, total, [0.0, 0.0, 1.0, 1.0]).is_ok()
+    };
+    if hecho {
+        con_estado(|e| {
+            e.app.miniaturas.remove(&ruta);
+            e.app.abrir(&mut e.gfx, ruta);
+            e.app.releer();
+        });
+    } else {
+        // SAFETY: cuadro de diálogo de la propia ventana, sin el estado prestado.
+        unsafe { MessageBoxW(Some(h), &HSTRING::from(t.no_guarda), w!("rustyviewer"), MB_OK | MB_ICONWARNING) };
+    }
+    repintar(h);
+}
+
+/// Empieza o para la presentación.
+unsafe fn presentar(h: HWND) {
+    let Some((parar, completar)) = con_estado(|e| match e.app.presentando {
+        Some(entro) => (true, entro && e.app.completa),
+        None => {
+            e.app.menu = None;
+            e.app.presentando = Some(!e.app.completa);
+            (false, !e.app.completa)
+        }
+    }) else {
+        return;
+    };
+    // SAFETY: temporizador y orden sobre la propia ventana, sin el estado prestado.
+    unsafe {
+        if completar {
+            pantalla_completa(h);
+        }
+        if parar {
+            let _ = KillTimer(Some(h), PASE);
+        } else {
+            SetTimer(Some(h), PASE, 4000, None);
+        }
+    }
+    con_estado(|e| {
+        if parar {
+            e.app.presentando = None;
+        } else {
+            // Los controles no tapan la primera foto.
+            e.app.movido = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or(e.app.movido);
+        }
+    });
+    repintar(h);
+}
+
 unsafe fn guardar_recorte(h: HWND) {
     let Some((origen, zona, giro, t)) = con_estado(|e| {
         let a = &e.app;
@@ -816,7 +991,9 @@ unsafe fn pantalla_completa(h: HWND) {
     }) else {
         return;
     };
-    if let Some(marca) = files::marca("fullscreen") {
+    // La pantalla completa de una presentación no se recuerda.
+    let pasando = con_estado(|e| e.app.presentando.is_some()) == Some(true);
+    if let Some(marca) = files::marca("fullscreen").filter(|_| !pasando) {
         files::recordar(&marca, entrar);
     }
     // SAFETY: cambia estilo y posición de la propia ventana, sin el estado prestado.
@@ -961,6 +1138,16 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let accion = con_estado(|e| {
                     let (x, y) = (x as f32, y as f32);
                     e.app.raton = (x, y);
+                    if e.app.presentando.is_some() {
+                        return Some(Accion::Presentar);
+                    }
+                    // Un clic fuera de la tarjeta de renombrar la cierra.
+                    if e.app.nombre_nuevo.is_some() {
+                        if !matches!(e.app.zona_en(x, y), Some(Zona::Nada)) {
+                            e.app.nombre_nuevo = None;
+                        }
+                        return None;
+                    }
                     // Con el menú abierto, un clic fuera solo lo cierra.
                     if e.app.menu.is_some() && !matches!(e.app.zona_en(x, y), Some(Zona::Menu(_) | Zona::Nada)) {
                         e.app.menu = None;
@@ -1035,6 +1222,25 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     con_estado(|e| if ruta.is_dir() { e.app.explorar(Some(ruta)) } else { e.app.abrir(&mut e.gfx, ruta) });
                     repintar(h);
                 }
+                return LRESULT(0);
+            }
+            WM_TIMER if w.0 == PASE => {
+                con_estado(|e| {
+                    // Un video se ve entero antes de pasar.
+                    if !matches!(&e.app.contenido, Contenido::Video(v) if v.reproduciendo()) {
+                        e.app.saltar(&mut e.gfx, 1);
+                    }
+                });
+                repintar(h);
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                con_estado(|e| {
+                    if let (Some(c), Some(letra)) = (&mut e.app.nombre_nuevo, char::from_u32(w.0 as u32)) {
+                        c.escribir(letra);
+                    }
+                });
+                repintar(h);
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -1113,6 +1319,11 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             WM_DESTROY => {
+                // El volumen se recuerda para la próxima vez.
+                if let (Some(marca), Some((v, m))) = (files::marca("volume"), con_estado(|e| (e.app.volumen, e.app.silencio))) {
+                    let _ = marca.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(marca, format!("{v} {}", u8::from(m)));
+                }
                 // Suelta el video antes de salir para que no siga sonando.
                 ESTADO.with(|e| e.borrow_mut().take());
                 PostQuitMessage(0);
@@ -1190,6 +1401,7 @@ fn main() -> Result<()> {
         DragAcceptFiles(h, true);
 
         let (pedir, hechas) = media::hilo_miniaturas(h);
+        let recordado = files::marca("volume").and_then(|m| std::fs::read_to_string(m).ok()).and_then(|s| files::leer_volumen(&s)).unwrap_or((1.0, false));
         let mut app = App {
             ventana: h,
             archivo: None,
@@ -1219,8 +1431,12 @@ fn main() -> Result<()> {
             despl: (0.0, 0.0),
             cuadro: 0,
             toca: Instant::now(),
-            volumen: 1.0,
-            silencio: false,
+            volumen: recordado.0,
+            silencio: recordado.1,
+            nombre_nuevo: None,
+            repetir: false,
+            velocidad: 1.0,
+            presentando: None,
             escala: GetDpiForWindow(h) as f32 / 96.0 * ZOOM,
             cabeza: 0.0,
             aspecto: Default::default(),

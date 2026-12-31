@@ -1,6 +1,9 @@
 //! Órdenes del menú de clic derecho que se piden a Windows.
 //! Todas se llaman sin el estado prestado: sus ventanas atienden mensajes.
 
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -208,6 +211,18 @@ mod tests {
         for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
             assert!(v.iter().any(|(c, n, _)| c.ends_with("FileAssociations") && *n == format!(".{e}")));
         }
+    }
+}
+
+/// Apunta el giro en la propia foto sin volver a comprimirla (JPG y TIFF): conserva calidad y datos.
+pub fn guardar_orientacion(ruta: &Path, orientacion: u16) -> Result<()> {
+    // SAFETY: almacén de propiedades local; se cierra al soltarlo.
+    unsafe {
+        let almacen: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(ruta), None, GPS_READWRITE)?;
+        let mut clave = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(w!("System.Photo.Orientation"), &mut clave)?;
+        almacen.SetValue(&clave, &PROPVARIANT::from(orientacion))?;
+        almacen.Commit()
     }
 }
 

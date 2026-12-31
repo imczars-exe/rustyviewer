@@ -7,7 +7,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW};
 use windows::core::HSTRING;
 
-pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"];
+pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico"];
 pub const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
 
 pub fn extension(p: &Path) -> String {
@@ -54,6 +54,100 @@ pub fn recordar(marca: &Path, si: bool) {
     } else if let Some(dir) = marca.parent() {
         let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(marca, []));
     }
+}
+
+/// La misma ruta con otro nombre (la extensión se conserva). `None` si el nombre no sirve.
+pub fn renombrado(ruta: &Path, nombre: &str) -> Option<PathBuf> {
+    let nombre = nombre.trim();
+    let prohibido = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);
+    if nombre.is_empty() || nombre.ends_with('.') || nombre.chars().any(prohibido) {
+        return None;
+    }
+    let ext = ruta.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    Some(ruta.with_file_name(format!("{nombre}{ext}")))
+}
+
+/// Cambia el nombre sin pisar otro archivo (solo cambiar mayúsculas sí vale).
+pub fn renombrar(de: &Path, a: &Path) -> std::io::Result<()> {
+    let mismo = de.as_os_str().to_string_lossy().to_lowercase() == a.as_os_str().to_string_lossy().to_lowercase();
+    if !mismo && a.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(de, a)
+}
+
+/// Un renglón editable. `todo`: está todo seleccionado y lo que se escriba lo sustituye.
+pub struct Campo {
+    pub letras: Vec<char>,
+    pub cursor: usize,
+    pub todo: bool,
+}
+
+impl Campo {
+    pub fn new(s: &str) -> Self {
+        let letras: Vec<char> = s.chars().collect();
+        Self { cursor: letras.len(), letras, todo: true }
+    }
+
+    pub fn texto(&self) -> String {
+        self.letras.iter().collect()
+    }
+
+    fn vaciar_si_todo(&mut self) -> bool {
+        let todo = std::mem::take(&mut self.todo);
+        if todo {
+            self.letras.clear();
+            self.cursor = 0;
+        }
+        todo
+    }
+
+    pub fn escribir(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        self.vaciar_si_todo();
+        if self.letras.len() < 200 {
+            self.letras.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+
+    pub fn retroceso(&mut self) {
+        if !self.vaciar_si_todo() && self.cursor > 0 {
+            self.cursor -= 1;
+            self.letras.remove(self.cursor);
+        }
+    }
+
+    pub fn suprimir(&mut self) {
+        if !self.vaciar_si_todo() && self.cursor < self.letras.len() {
+            self.letras.remove(self.cursor);
+        }
+    }
+
+    pub fn mover(&mut self, a: usize) {
+        self.todo = false;
+        self.cursor = a.min(self.letras.len());
+    }
+}
+
+/// El cuadro que Windows apunta en `System.Photo.Orientation` para un giro a la derecha.
+pub fn orientacion(giro: f32) -> u16 {
+    [1, 6, 3, 8][(giro / 90.0).round() as usize % 4]
+}
+
+/// La velocidad siguiente del video, en bucle.
+pub fn otra_velocidad(v: f64) -> f64 {
+    const TODAS: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
+    TODAS.into_iter().find(|&x| x > v + 0.01).unwrap_or(TODAS[0])
+}
+
+/// El volumen guardado ("0.5 1" = a la mitad y en silencio); lo ilegible se ignora.
+pub fn leer_volumen(s: &str) -> Option<(f64, bool)> {
+    let (v, m) = s.trim().split_once(' ')?;
+    let v: f64 = v.parse().ok().filter(|v: &f64| (0.0..=1.0).contains(v))?;
+    Some((v, m == "1"))
 }
 
 /// Orden del Explorador: "foto2" antes que "foto10".
@@ -159,6 +253,10 @@ pub struct Textos {
     pub nota: &'static str,
     pub elegir: &'static str,
     pub ahora_no: &'static str,
+    pub renombrar: &'static str,
+    pub guardar_giro: &'static str,
+    pub presentacion: &'static str,
+    pub no_renombra: &'static str,
     pub fallo: &'static str,
 }
 
@@ -195,6 +293,10 @@ pub const INGLES: Textos = Textos {
     nota: "Windows will ask you to confirm each format",
     elegir: "Choose",
     ahora_no: "Not now",
+    renombrar: "Rename",
+    guardar_giro: "Save rotation",
+    presentacion: "Slideshow",
+    no_renombra: "Could not rename the file.",
     fallo: "Windows could not do that.",
 };
 
@@ -231,6 +333,10 @@ pub const ESPANOL: Textos = Textos {
     nota: "Windows te pedirá confirmar cada formato",
     elegir: "Elegir",
     ahora_no: "Ahora no",
+    renombrar: "Renombrar",
+    guardar_giro: "Guardar giro",
+    presentacion: "Presentación",
+    no_renombra: "No se pudo cambiar el nombre.",
     fallo: "Windows no pudo hacerlo.",
 };
 
@@ -267,6 +373,10 @@ pub const COREANO: Textos = Textos {
     nota: "Windows에서 형식마다 확인해야 합니다",
     elegir: "선택",
     ahora_no: "나중에",
+    renombrar: "이름 바꾸기",
+    guardar_giro: "회전 저장",
+    presentacion: "슬라이드 쇼",
+    no_renombra: "이름을 바꿀 수 없습니다.",
     fallo: "Windows에서 작업을 수행할 수 없습니다.",
 };
 
@@ -508,6 +618,47 @@ impl Aspecto {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renombrar_no_pisa_y_conserva_la_extension() {
+        use super::{renombrado, renombrar};
+        let dir = std::env::temp_dir().join(format!("rustyviewer-nombre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.jpg"), dir.join("b.jpg"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        assert_eq!(renombrado(&a, " c d "), Some(dir.join("c d.jpg")));
+        assert!(["", "  ", "x/y", r"..\x", "x:y", "x?"].iter().all(|n| renombrado(&a, n).is_none()));
+        assert!(renombrar(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        renombrar(&a, &dir.join("A.jpg")).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn el_campo_de_texto_edita() {
+        let mut c = super::Campo::new("foto");
+        c.escribir('a');
+        c.escribir('ñ');
+        c.mover(0);
+        c.suprimir();
+        c.escribir('b');
+        c.mover(99);
+        c.retroceso();
+        assert_eq!((c.texto().as_str(), c.cursor), ("b", 1));
+        let mut d = super::Campo::new("x");
+        d.retroceso();
+        d.retroceso();
+        assert_eq!(d.texto(), "");
+    }
+
+    #[test]
+    fn giro_velocidad_y_volumen() {
+        use super::{leer_volumen, orientacion, otra_velocidad};
+        assert_eq!([0.0, 90.0, 180.0, 270.0].map(orientacion), [1, 6, 3, 8]);
+        assert_eq!((otra_velocidad(1.0), otra_velocidad(2.0), otra_velocidad(0.5)), (1.25, 0.5, 1.0));
+        assert_eq!((leer_volumen("0.5 1"), leer_volumen("7 0"), leer_volumen("x")), (Some((0.5, true)), None, None));
+    }
+
     #[test]
     fn las_flechas_dan_la_vuelta() {
         use super::vecino;

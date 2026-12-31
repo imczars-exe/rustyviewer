@@ -233,6 +233,27 @@ unsafe fn pixeles(wic: &IWICImagingFactory, origen: &IWICBitmapSource, maximo: u
     }
 }
 
+/// Un ICO trae la misma imagen en varios tamaños: vale la mayor. Del resto, el primer cuadro.
+unsafe fn principal(dec: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode> {
+    // SAFETY: consultas a un decodificador propio.
+    unsafe {
+        let mut mejor = dec.GetFrame(0)?;
+        if dec.GetContainerFormat()? == GUID_ContainerFormatIco {
+            let ancho = |c: &IWICBitmapFrameDecode| {
+                let (mut w, mut h) = (0, 0);
+                c.GetSize(&mut w, &mut h).map(|()| w)
+            };
+            for i in 1..dec.GetFrameCount()? {
+                let otro = dec.GetFrame(i)?;
+                if ancho(&otro)? > ancho(&mejor)? {
+                    mejor = otro;
+                }
+            }
+        }
+        Ok(mejor)
+    }
+}
+
 pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
@@ -243,7 +264,7 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
         if cuantos > 1 && formato == GUID_ContainerFormatGif {
             return gif(gfx, &wic, &dec, cuantos);
         }
-        let cuadro = dec.GetFrame(0)?;
+        let cuadro = principal(&dec)?;
         // Si la animación no se puede leer, queda la imagen fija.
         if let Ok(f) = animada(gfx, &wic, ruta, &formato, cuantos, &cuadro) {
             return Ok(f);
@@ -269,7 +290,7 @@ pub fn pixeles_girados(ruta: &Path, giro: f32) -> Result<(u32, u32, Vec<u8>)> {
     // SAFETY: decodificación con objetos locales.
     unsafe {
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-        let cuadro = dec.GetFrame(0)?;
+        let cuadro = principal(&dec)?;
         let giro = match (giro / 90.0).round() as i32 % 4 {
             1 => WICBitmapTransformRotate90,
             2 => WICBitmapTransformRotate180,
@@ -326,7 +347,7 @@ fn escribir_recorte(origen: &Path, destino: &Path, ext: &str, giro: f32, zona: [
     unsafe {
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(origen), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         // Entera en memoria: girar leyendo del archivo es lentísimo.
-        let mut imagen: IWICBitmapSource = wic.CreateBitmapFromSource(&dec.GetFrame(0)?, WICBitmapCacheOnLoad)?.cast()?;
+        let mut imagen: IWICBitmapSource = wic.CreateBitmapFromSource(&principal(&dec)?, WICBitmapCacheOnLoad)?.cast()?;
         let vueltas = (giro / 90.0).round() as i32 % 4;
         if vueltas != 0 {
             let girador = wic.CreateBitmapFlipRotator()?;
