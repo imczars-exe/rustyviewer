@@ -17,19 +17,185 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{BSTR, Error, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{BSTR, Error, GUID, HSTRING, Interface, PCWSTR, Result, w};
 use windows_core::implement;
 
 /// Memoria máxima para los cuadros de un GIF animado.
 const MAX_GIF: usize = 256 << 20;
 
 pub struct Foto {
-    /// Cuadros y su duración en ms (una foto normal tiene uno).
+    /// Cuadros y su duración en ms (una foto normal tiene uno; WebP y AVIF animados, solo el actual).
     pub cuadros: Vec<(ID2D1Bitmap1, u32)>,
     pub ancho: u32,
     pub alto: u32,
     /// Giro que indica la cámara (EXIF).
     pub giro: f32,
+    animacion: Option<Animacion>,
+}
+
+impl Foto {
+    pub fn animada(&self) -> bool {
+        self.cuadros.len() > 1 || self.animacion.is_some()
+    }
+
+    /// Pasa al cuadro siguiente y devuelve cuánto dura; `None` si ya no se puede seguir.
+    pub fn avanzar(&mut self, gfx: &Gfx, cuadro: &mut usize) -> Option<u32> {
+        if let Some(a) = &mut self.animacion {
+            let (ancho, alto, bgra, ms) = a.siguiente(gfx.lado_maximo()).ok()?;
+            self.cuadros[0] = (gfx.bitmap(ancho, alto, &bgra).ok()?, ms);
+        } else {
+            *cuadro = (*cuadro + 1) % self.cuadros.len();
+        }
+        Some(self.cuadros[*cuadro].1)
+    }
+}
+
+/// Los navegadores tratan las esperas casi nulas como 100 ms.
+fn espera(ms: u32) -> u32 {
+    if ms <= 10 { 100 } else { ms }
+}
+
+/// WebP o AVIF animado: se decodifica cuadro a cuadro, desde una copia en memoria para no retener el archivo.
+// shortcut: se decodifica en el hilo de la ventana; pasarlo a otro si las animaciones muy grandes la frenan.
+enum Animacion {
+    WebP { wic: IWICImagingFactory, dec: IWICBitmapDecoder, cuantos: u32, i: u32 },
+    Avif { lector: IMFSourceReader, ancho: u32, alto: u32 },
+}
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+impl Animacion {
+    fn webp(wic: &IWICImagingFactory, datos: &[u8]) -> Result<Self> {
+        // SAFETY: objetos locales; el flujo guarda su propia copia de los datos.
+        unsafe {
+            let flujo = SHCreateMemStream(Some(datos)).ok_or_else(Error::empty)?;
+            let dec = wic.CreateDecoderFromStream(&flujo, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let cuantos = dec.GetFrameCount()?;
+            Ok(Self::WebP { wic: wic.clone(), dec, cuantos, i: 0 })
+        }
+    }
+
+    /// WIC solo ve la imagen fija: la secuencia se lee como el video que es. `ancho` y `alto` son
+    /// los de la imagen fija, porque el decodificador redondea a pares.
+    // shortcut: sin transparencia (el AV1 de Windows no lee la pista alfa, ni WIC en las fijas); usar otro decodificador si hace falta.
+    fn avif(mut datos: Vec<u8>, ancho: u32, alto: u32) -> Result<Self> {
+        preparar_avif(&mut datos, 0);
+        iniciar_mf();
+        // SAFETY: objetos locales; el flujo guarda su propia copia de los datos.
+        unsafe {
+            let flujo = MFCreateMFByteStreamOnStream(&SHCreateMemStream(Some(&datos)).ok_or_else(Error::empty)?)?;
+            flujo.cast::<IMFAttributes>()?.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("video/mp4"))?;
+            let mut atributos = None;
+            MFCreateAttributes(&mut atributos, 2)?;
+            let atributos = atributos.ok_or_else(Error::empty)?;
+            atributos.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            // Sin esto iguala la duración de todos los cuadros.
+            atributos.SetUINT32(&MF_XVP_DISABLE_FRC, 1)?;
+            let lector = MFCreateSourceReaderFromByteStream(&flujo, &atributos)?;
+            let tipo = MFCreateMediaType()?;
+            tipo.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            tipo.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            lector.SetCurrentMediaType(VIDEO, None, &tipo)?;
+            Ok(Self::Avif { lector, ancho, alto })
+        }
+    }
+
+    /// Ancho, alto, BGRA premultiplicado y duración en ms. Tras el último vuelve al primero.
+    fn siguiente(&mut self, maximo: u32) -> Result<(u32, u32, Vec<u8>, u32)> {
+        // SAFETY: objetos propios; el búfer de Media Foundation solo se lee mientras está bloqueado.
+        unsafe {
+            match self {
+                Self::WebP { wic, dec, cuantos, i } => {
+                    // WIC ya entrega cada cuadro compuesto sobre los anteriores.
+                    let cuadro = dec.GetFrame(*i)?;
+                    *i = (*i + 1) % *cuantos;
+                    let ms = cuadro.GetMetadataQueryReader().ok().and_then(|m| numero(&m, w!("/ANMF/FrameDuration"))).unwrap_or(100);
+                    let (ancho, alto, bgra) = pixeles(wic, &cuadro.cast()?, maximo)?;
+                    Ok((ancho, alto, bgra, espera(ms)))
+                }
+                Self::Avif { lector, ancho, alto } => {
+                    let mut vueltas = 0;
+                    let muestra = loop {
+                        let (mut avisos, mut muestra) = (0, None);
+                        lector.ReadSample(VIDEO, 0, None, Some(&mut avisos), None, Some(&mut muestra))?;
+                        if let Some(m) = muestra {
+                            break m;
+                        }
+                        if avisos & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                            vueltas += 1;
+                            if vueltas > 1 {
+                                return Err(Error::empty());
+                            }
+                            lector.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64))?;
+                        }
+                    };
+                    let medidas = lector.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                    let fila = (medidas >> 32) as usize * 4;
+                    let (w, h) = ((*ancho).min((medidas >> 32) as u32), (*alto).min(medidas as u32));
+                    let ms = (muestra.GetSampleDuration().unwrap_or(1_000_000) as f64 / 10_000.0).round() as u32;
+                    let bufer = muestra.ConvertToContiguousBuffer()?;
+                    let (mut p, mut n) = (std::ptr::null_mut(), 0);
+                    bufer.Lock(&mut p, None, Some(&mut n))?;
+                    let bgra = (n as usize >= fila * medidas as u32 as usize && w > 0 && h > 0)
+                        .then(|| std::slice::from_raw_parts(p, n as usize).chunks_exact(fila).take(h as usize).flat_map(|f| &f[..w as usize * 4]).copied().collect());
+                    bufer.Unlock()?;
+                    Ok((w, h, bgra.ok_or_else(Error::empty)?, espera(ms)))
+                }
+            }
+        }
+    }
+}
+
+/// ¿Lleva una secuencia (marca `avis`) y no solo una imagen fija?
+fn es_secuencia(datos: &[u8]) -> bool {
+    let largo = datos.first_chunk::<4>().map_or(0, |n| u32::from_be_bytes(*n) as usize);
+    datos.get(8..largo).is_some_and(|marcas| marcas.chunks_exact(4).any(|m| m == b"avis"))
+}
+
+/// Retoca las cajas de una secuencia AVIF para que Media Foundation la lea como un MP4: deja solo la
+/// pista de imagen, la declara de video y quita las duraciones "desconocidas" (todo unos), que lo cuelgan.
+fn preparar_avif(mut b: &mut [u8], nivel: u8) {
+    while let Some(corto) = b.first_chunk::<4>() {
+        let (cabeza, largo) = match u32::from_be_bytes(*corto) as usize {
+            0 => (8, b.len()),
+            1 => (16, b.get(8..16).map_or(0, |n| u64::from_be_bytes(n.try_into().unwrap()) as usize)),
+            n => (8, n),
+        };
+        if largo < cabeza || largo > b.len() {
+            return;
+        }
+        let (caja, resto) = b.split_at_mut(largo);
+        b = resto;
+        let tipo: [u8; 4] = caja[4..8].try_into().unwrap();
+        let de_imagen = |c: &[u8]| c.windows(16).any(|v| v.starts_with(b"hdlr") && v.ends_with(b"pict"));
+        match &tipo {
+            b"trak" if !de_imagen(caja) => caja[4..8].copy_from_slice(b"free"),
+            b"meta" => caja[4..8].copy_from_slice(b"free"),
+            // moov > trak > mdia: más hondo no hay nada que tocar, y sin tope un archivo trucado desborda la pila.
+            b"moov" | b"trak" | b"mdia" if nivel < 3 => preparar_avif(&mut caja[cabeza..], nivel + 1),
+            b"hdlr" => {
+                if let Some(clase) = caja.get_mut(cabeza + 8..cabeza + 12) {
+                    clase.copy_from_slice(b"vide");
+                }
+            }
+            b"mvhd" | b"tkhd" => {
+                let larga = caja.get(cabeza) == Some(&1);
+                let (donde, n) = match (&tipo == b"tkhd", larga) {
+                    (true, true) => (28, 8),
+                    (true, false) => (20, 4),
+                    (false, true) => (24, 8),
+                    (false, false) => (16, 4),
+                };
+                if let Some(duracion) = caja.get_mut(cabeza + donde..cabeza + donde + n)
+                    && duracion.iter().all(|&x| x == 255)
+                {
+                    duracion.fill(0);
+                    duracion[n - 1] = 1;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn fabrica() -> Result<IWICImagingFactory> {
@@ -73,10 +239,15 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
     unsafe {
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let cuantos = dec.GetFrameCount()?;
-        if cuantos > 1 && dec.GetContainerFormat()? == GUID_ContainerFormatGif {
+        let formato = dec.GetContainerFormat()?;
+        if cuantos > 1 && formato == GUID_ContainerFormatGif {
             return gif(gfx, &wic, &dec, cuantos);
         }
         let cuadro = dec.GetFrame(0)?;
+        // Si la animación no se puede leer, queda la imagen fija.
+        if let Ok(f) = animada(gfx, &wic, ruta, &formato, cuantos, &cuadro) {
+            return Ok(f);
+        }
         let giro = cuadro
             .GetMetadataQueryReader()
             .ok()
@@ -88,7 +259,7 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
                 _ => 0.0,
             });
         let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
-        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro })
+        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro, animacion: None })
     }
 }
 
@@ -111,6 +282,26 @@ pub fn pixeles_girados(ruta: &Path, giro: f32) -> Result<(u32, u32, Vec<u8>)> {
         girada.Initialize(&entera, giro)?;
         pixeles(&wic, &girada.cast()?, u32::MAX)
     }
+}
+
+unsafe fn animada(gfx: &Gfx, wic: &IWICImagingFactory, ruta: &Path, formato: &GUID, cuantos: u32, fija: &IWICBitmapFrameDecode) -> Result<Foto> {
+    let leer = || std::fs::read(ruta).map_err(|_| Error::empty());
+    let mut animacion = if *formato == GUID_ContainerFormatWebp && cuantos > 1 {
+        Animacion::webp(wic, &leer()?)?
+    } else if *formato == GUID_ContainerFormatHeif {
+        let datos = leer()?;
+        if !es_secuencia(&datos) {
+            return Err(Error::empty());
+        }
+        let (mut ancho, mut alto) = (0, 0);
+        // SAFETY: salidas locales.
+        unsafe { fija.GetSize(&mut ancho, &mut alto)? };
+        Animacion::avif(datos, ancho, alto)?
+    } else {
+        return Err(Error::empty());
+    };
+    let (ancho, alto, bgra, ms) = animacion.siguiente(gfx.lado_maximo())?;
+    Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, ms)], ancho, alto, giro: 0.0, animacion: Some(animacion) })
 }
 
 /// Guarda en `destino` el trozo `zona` de `origen` (en fracciones de la imagen ya girada).
@@ -196,7 +387,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
             let meta = cuadro.GetMetadataQueryReader()?;
             let x = numero(&meta, w!("/imgdesc/Left")).unwrap_or(0) as usize;
             let y = numero(&meta, w!("/imgdesc/Top")).unwrap_or(0) as usize;
-            let espera = numero(&meta, w!("/grctlext/Delay")).unwrap_or(10) * 10;
+            let ms = numero(&meta, w!("/grctlext/Delay")).unwrap_or(10) * 10;
             let descarte = numero(&meta, w!("/grctlext/Disposal")).unwrap_or(0);
             let (w, h, parche) = pixeles(wic, &cuadro.cast()?, gfx.lado_maximo())?;
             let previo = (descarte == 3).then(|| lienzo.clone());
@@ -210,8 +401,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
                     }
                 }
             }
-            // Los navegadores tratan las esperas casi nulas como 100 ms.
-            cuadros.push((gfx.bitmap(ancho as u32, alto as u32, &lienzo)?, if espera < 20 { 100 } else { espera }));
+            cuadros.push((gfx.bitmap(ancho as u32, alto as u32, &lienzo)?, espera(ms)));
             if (cuadros.len() + 1) * lienzo.len() > MAX_GIF {
                 break;
             }
@@ -223,7 +413,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
                 lienzo = p;
             }
         }
-        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0 })
+        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0, animacion: None })
     }
 }
 
@@ -243,6 +433,15 @@ impl IMFMediaEngineNotify_Impl for Aviso_Impl {
     }
 }
 
+/// Media Foundation solo se arranca con el primer video o AVIF animado: las fotos no lo pagan.
+fn iniciar_mf() {
+    static INICIO: std::sync::Once = std::sync::Once::new();
+    // SAFETY: inicialización única.
+    INICIO.call_once(|| unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    });
+}
+
 pub struct Video {
     pub motor: IMFMediaEngineEx,
     cuadro: Option<(ID3D11Texture2D, ID2D1Bitmap1, u32, u32)>,
@@ -253,13 +452,9 @@ pub struct Video {
 
 impl Video {
     pub fn abrir(gfx: &Gfx, ventana: HWND, ruta: &Path, serie: isize, volumen: f64, silencio: bool) -> Result<Self> {
-        static INICIO: std::sync::Once = std::sync::Once::new();
-        // Media Foundation solo se arranca al abrir el primer video: las fotos no lo pagan.
-        // SAFETY: inicialización única; el resto son objetos COM locales.
+        iniciar_mf();
+        // SAFETY: objetos COM locales.
         unsafe {
-            INICIO.call_once(|| {
-                let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-            });
             let (mut ficha, mut gestor) = (0, None);
             MFCreateDXGIDeviceManager(&mut ficha, &mut gestor)?;
             let gestor = gestor.ok_or_else(Error::empty)?;
@@ -422,6 +617,53 @@ mod tests {
         assert!(super::guardar_recorte(&roto, &ruta, 0.0, [0.0, 0.0, 1.0, 1.0]).is_err());
         assert_eq!(std::fs::read(&ruta).unwrap(), nuevo);
         _ = (std::fs::remove_file(&ruta), std::fs::remove_file(&roto));
+    }
+
+    /// Compara con las muestras: un cuadrado que avanza 20 px por cuadro sobre fondo azul.
+    #[test]
+    #[ignore = "necesita las extensiones WebP y AV1 de Windows"]
+    fn webp_y_avif_animados_dan_todos_los_cuadros_y_repiten() {
+        use windows::Win32::System::Com::*;
+        // SAFETY: COM para el hilo de la prueba.
+        unsafe { _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let webp = super::Animacion::webp(&super::fabrica().unwrap(), include_bytes!("../assets/pruebas/animada.webp")).unwrap();
+        let avif = super::Animacion::avif(include_bytes!("../assets/pruebas/animada.avif").to_vec(), 159, 95).unwrap();
+        for (mut a, medidas) in [(webp, (160, 96)), (avif, (159, 95))] {
+            for i in (0..6).chain(0..6) {
+                let (w, h, bgra, ms) = a.siguiente(4096).unwrap();
+                assert_eq!((w, h, ms), (medidas.0, medidas.1, 50 * (i as u32 + 1)));
+                // La fila 33 distingue también una imagen del revés.
+                for j in 0..6 {
+                    let p = &bgra[(33 * w as usize + 20 + j * 20) * 4..][..4];
+                    assert_eq!(p[0] < 100, i == j, "cuadro {i}, cuadrado {j}: {p:?}");
+                    assert_eq!(p[3], 255);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn la_secuencia_avif_queda_como_video() {
+        let original = include_bytes!("../assets/pruebas/animada.avif");
+        assert!(super::es_secuencia(original));
+        assert!(!super::es_secuencia(b"\0\0\0\x14ftypavif\0\0\0\0mif1avis"));
+        let mut b = original.to_vec();
+        super::preparar_avif(&mut b, 0);
+        let hay = |b: &[u8], que: &[u8]| b.windows(que.len()).any(|v| v == que);
+        assert!(hay(original, &[255; 8]) && !hay(&b, &[255; 8]));
+        assert!(!hay(original, b"vide") && hay(&b, b"vide"));
+        // Cortado por cualquier sitio, no se sale.
+        for n in 0..original.len() {
+            super::es_secuencia(&original[..n]);
+            super::preparar_avif(&mut original[..n].to_vec(), 0);
+        }
+    }
+
+    #[test]
+    fn un_avif_con_cajas_sin_fin_no_desborda_la_pila() {
+        const N: u32 = 200_000;
+        let mut b: Vec<u8> = (0..N).flat_map(|i| [((N - i) * 8).to_be_bytes(), *b"moov"].concat()).collect();
+        super::preparar_avif(&mut b, 0);
     }
 
     #[test]
