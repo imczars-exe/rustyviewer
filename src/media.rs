@@ -19,6 +19,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BSTR, Error, GUID, HSTRING, Interface, PCWSTR, Result, w};
 use windows_core::implement;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use jxl::api::{AlphaMode, Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat};
 use zune_core::bytestream::ZCursor;
 use zune_core::options::DecoderOptions;
 use zune_png::PngDecoder;
@@ -279,6 +281,9 @@ pub enum Decodificada {
 
 /// Ancho y alto, leyendo solo la cabecera.
 pub fn medidas(ruta: &Path) -> Option<(u32, u32)> {
+    if es_jxl(ruta) {
+        return jxl_medidas(ruta);
+    }
     let wic = fabrica().ok()?;
     let (mut ancho, mut alto) = (0, 0);
     // SAFETY: decodificador local y salidas locales.
@@ -291,6 +296,10 @@ pub fn medidas(ruta: &Path) -> Option<(u32, u32)> {
 
 /// Decodifica sin tocar el dibujo, para hacerlo en otro hilo.
 pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
+    if es_jxl(ruta) {
+        let (ancho, alto, bgra) = jxl(ruta).ok_or_else(Error::empty)?;
+        return Ok(Decodificada::Fija(Fija { ancho, alto, giro: 0.0, bgra }));
+    }
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
     unsafe {
@@ -345,18 +354,109 @@ fn png(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
         } else if canales != 4 {
             return None;
         }
-        // RGBA a BGRA premultiplicado, repartido entre los núcleos.
-        let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let trozo = total.div_ceil(nucleos) * 4;
-        std::thread::scope(|s| {
-            for parte in puntos.chunks_mut(trozo) {
-                s.spawn(move || premultiplicar(parte, canales == 4));
-            }
-        });
+        a_bgra(&mut puntos, canales == 4);
         Some((ancho as u32, alto as u32, puntos))
     })
     .ok()
     .flatten()
+}
+
+/// RGBA a BGRA premultiplicado, repartido entre los núcleos.
+fn a_bgra(puntos: &mut [u8], cambiar: bool) {
+    let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let trozo = (puntos.len() / 4).div_ceil(nucleos).max(1) * 4;
+    std::thread::scope(|s| {
+        for parte in puntos.chunks_mut(trozo) {
+            s.spawn(move || premultiplicar(parte, cambiar));
+        }
+    });
+}
+
+fn es_jxl(ruta: &Path) -> bool {
+    crate::files::extension(ruta) == "jxl"
+}
+
+/// Reparte entre los núcleos las tareas que pide el lector de JPEG XL.
+struct Hilos(usize);
+
+impl JxlParallelRunner for Hilos {
+    fn run(&mut self, num: usize, fun: &JxlParallelRunnerFun) -> jxl::error::Result<()> {
+        let siguiente = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let hilos: Vec<_> = (0..self.0.min(num))
+                .map(|_| {
+                    s.spawn(|| loop {
+                        let i = siguiente.fetch_add(1, Ordering::Relaxed);
+                        if i >= num {
+                            return Ok(());
+                        }
+                        fun(i)?;
+                    })
+                })
+                .collect();
+            hilos.into_iter().try_for_each(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        })
+    }
+
+    fn num_threads(&self) -> usize {
+        self.0
+    }
+}
+
+/// JPEG XL: Windows no lo trae de fábrica, así que lo lee `jxl`, el decodificador en Rust de libjxl.
+/// Ya sale girado, en BGRA y premultiplicado.
+/// shortcut: de una animación solo se ve el primer cuadro; no abre CMYK ni más de `LADO`; y un archivo
+/// HDR o de gama ancha no se convierte a sRGB (la librería no deja pedirlo todavía).
+fn jxl(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let datos = std::fs::read(ruta).ok()?;
+    // Un archivo dañado no debe llevarse el hilo que decodifica.
+    std::panic::catch_unwind(|| {
+        let mut entrada = datos.as_slice();
+        let mut hilos = Hilos(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let mut opciones = JxlDecoderOptions::default();
+        opciones.alpha_mode = AlphaMode::Premultiplied;
+        let mut dec = JxlDecoder::new(opciones);
+        let (mut ancho, mut alto) = (0, 0);
+        let mut puntos = Vec::new();
+        loop {
+            let paso = if puntos.is_empty() {
+                dec.process(&mut entrada, None, Some(&mut hilos))
+            } else {
+                let mut destino = [JxlOutputBuffer::new(&mut puntos, alto, ancho * 4)];
+                dec.process(&mut entrada, Some(&mut destino), Some(&mut hilos))
+            };
+            match paso.ok()? {
+                Event::BasicInfo => {
+                    let info = dec.basic_info()?;
+                    (ancho, alto) = info.size;
+                    let lado = LADO as usize;
+                    if ancho == 0 || alto == 0 || ancho > lado || alto > lado || info.extra_channels.iter().any(|c| format!("{:?}", c.ec_type) == "Black") {
+                        return None;
+                    }
+                    let extra_channel_format = vec![None; info.extra_channels.len()];
+                    let color_data_format = Some(JxlDataFormat::U8 { bit_depth: 8 });
+                    dec.set_pixel_format(JxlPixelFormat { color_type: JxlColorType::Bgra, color_data_format, extra_channel_format }).ok()?;
+                }
+                Event::FrameHeader => puntos = vec![0; ancho * alto * 4],
+                Event::FrameComplete { .. } => return Some((ancho as u32, alto as u32, puntos)),
+                // Sin más datos que darle, el archivo está cortado.
+                Event::NeedMoreInput { .. } if !entrada.is_empty() => {}
+                _ => return None,
+            }
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+/// Ancho y alto de un JPEG XL, leyendo solo la cabecera.
+fn jxl_medidas(ruta: &Path) -> Option<(u32, u32)> {
+    let mut entrada = std::io::BufReader::new(std::fs::File::open(ruta).ok()?);
+    let mut dec = JxlDecoder::new(JxlDecoderOptions::default());
+    match dec.process(&mut entrada, None, None).ok()? {
+        Event::BasicInfo => dec.basic_info().map(|i| (i.size.0 as u32, i.size.1 as u32)),
+        _ => None,
+    }
 }
 
 /// Cambia rojo por azul (`cambiar`) y multiplica el color por la transparencia, como hace WIC.
@@ -732,6 +832,30 @@ pub fn hilo_miniaturas(ventana: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn un_jxl_roto_no_tumba_nada() {
+        let ruta = std::env::temp_dir().join("rustyviewer-roto.jxl");
+        std::fs::write(&ruta, [0xff, 0x0a, 0x30, 0x54]).unwrap();
+        assert!(super::jxl(&ruta).is_none());
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    #[ignore = "necesita archivos de muestra en JXL_MUESTRAS"]
+    fn muestras_jxl() {
+        let dir = std::path::PathBuf::from(std::env::var("JXL_MUESTRAS").unwrap_or_default());
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| super::es_jxl(p)) {
+            let t = std::time::Instant::now();
+            let r = super::jxl(&f);
+            println!("{} -> {:?} {} ms, primer punto {:?}", f.file_name().unwrap().to_string_lossy(), r.as_ref().map(|r| (r.0, r.1)), t.elapsed().as_millis(), r.as_ref().map(|r| &r.2[..4]));
+            let referencia = f.with_file_name("ref.bgra");
+            if f.ends_with("sin-perdida.jxl") && let (Some(r), Ok(bien)) = (r, std::fs::read(referencia)) {
+                let peor = r.2.iter().zip(&bien).map(|(a, b)| a.abs_diff(*b)).max();
+                println!("diferencia máxima con libjxl: {peor:?}, tamaños {} {}", r.2.len(), bien.len());
+            }
+        }
+    }
+
     /// El decodificador rápido debe dar los mismos píxeles que el de Windows.
     #[test]
     fn el_png_rapido_da_lo_mismo_que_windows() {

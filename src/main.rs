@@ -165,9 +165,11 @@ impl App {
         }
     }
 
-    /// Solo fotos fijas.
+    /// Solo fotos fijas. El recorte y el fondo de pantalla vuelven a leer el archivo con Windows,
+    /// que de serie no abre JPEG XL.
     pub fn puede_recortar(&self) -> bool {
         matches!(&self.contenido, Contenido::Foto(f) if !f.animada())
+            && !self.archivo.as_ref().is_some_and(|p| files::extension(p) == "jxl")
     }
 
     /// Medidas de la foto tal como se ve, ya girada.

@@ -7,7 +7,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW};
 use windows::core::HSTRING;
 
-pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico"];
+pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico", "jxl"];
 pub const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
 
 pub fn extension(p: &Path) -> String {

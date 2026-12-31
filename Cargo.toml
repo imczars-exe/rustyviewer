@@ -12,7 +12,9 @@ windows = { version = "0.101.0", features = ["ApplicationModel_DataTransfer", "F
 windows-collections = "0.101.0"
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
+jxl = "0.8.0"
 
 [profile.release]
 lto = true
 strip = true
+codegen-units = 1
