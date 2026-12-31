@@ -467,7 +467,7 @@ impl Lienzo<'_> {
                 let (cw, ch) = (tw / e, th / e);
                 let origen = rect((w - cw) / 2.0, (h - ch) / 2.0, (w + cw) / 2.0, (h + ch) / 2.0);
                 self.g.recortar(marco);
-                self.g.imagen(&bmp, marco, 0.0, Some(origen));
+                self.g.imagen(&bmp, marco, 0.0, Some(origen), false);
                 self.g.soltar_recorte();
                 let fondo = if actual { a.elegido } else if encima { a.hover } else { a.barra };
                 self.g.esquinas(marco, self.px(5.0), fondo);
@@ -759,11 +759,12 @@ impl Lienzo<'_> {
         let tumbada = (giro / 90.0).round() as i32 % 2 != 0;
         let (vw, vh) = if tumbada { (h, w) } else { (w, h) };
         let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-        let e = (aw / vw as f32).min(ah / vh as f32) * 2f32.powf(self.app.zoom);
+        let (zoom, despl) = self.app.vista_zoom();
+        let e = (aw / vw as f32).min(ah / vh as f32) * 2f32.powf(zoom);
         let (dw, dh) = (w as f32 * e, h as f32 * e);
-        let (cx, cy) = ((area.left + area.right) / 2.0 + self.app.despl.0, (area.top + area.bottom) / 2.0 + self.app.despl.1);
+        let (cx, cy) = ((area.left + area.right) / 2.0 + despl.0, (area.top + area.bottom) / 2.0 + despl.1);
         self.g.recortar(area);
-        self.g.imagen(&bmp, rect(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0), giro, None);
+        self.g.imagen(&bmp, rect(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0), giro, None, self.app.desde.is_some());
         let (mw, mh) = if tumbada { (dh, dw) } else { (dw, dh) };
         self.app.vista = rect(cx - mw / 2.0, cy - mh / 2.0, cx + mw / 2.0, cy + mh / 2.0);
         self.g.soltar_recorte();

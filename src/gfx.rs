@@ -2,7 +2,9 @@
 
 use crate::files::Rgb;
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HMODULE, HWND};
+use std::sync::mpsc::Receiver;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -31,32 +33,51 @@ fn color(c: Rgb) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 }
 }
 
+fn dispositivo(tipo: D3D_DRIVER_TYPE, marcas: D3D11_CREATE_DEVICE_FLAG) -> Result<ID3D11Device> {
+    let mut d3d = None;
+    // SAFETY: creación estándar de Direct3D.
+    unsafe { D3D11CreateDevice(None, tipo, HMODULE::default(), marcas, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)? };
+    d3d.ok_or_else(windows::core::Error::empty)
+}
+
+fn tarjeta() -> Result<ID3D11Device> {
+    dispositivo(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+}
+
+pub const WM_GRAFICA: u32 = 0x8005;
+
+struct Aparato(ID3D11Device);
+// SAFETY: un dispositivo de Direct3D 11 se puede usar desde cualquier hilo.
+unsafe impl Send for Aparato {}
+
 pub struct Gfx {
     pub d3d: ID3D11Device,
     pub ctx: ID2D1DeviceContext,
     cadena: Option<IDXGISwapChain1>,
     ventana: HWND,
     /// Usando la tarjeta gráfica (si no, se dibuja por software).
-    grafica: bool,
+    pub grafica: bool,
+    /// Donde llega la tarjeta que arranca `preparar`.
+    lista: Option<Receiver<Aparato>>,
     texto: IDWriteFactory,
     pincel: ID2D1SolidColorBrush,
     formatos: HashMap<(String, u32), IDWriteTextFormat>,
 }
 
 impl Gfx {
-    /// Las fotos se dibujan por software: arrancar la tarjeta gráfica cuesta ~200 ms, solo el video la necesita.
+    /// Arrancar la tarjeta gráfica cuesta ~200 ms: una foto se empieza a dibujar por software
+    /// y se pasa a ella cuando `preparar` la tiene lista. El video la pide de entrada.
     pub fn nuevo(ventana: HWND, grafica: bool) -> Result<Self> {
-        // SAFETY: creación estándar de Direct3D, Direct2D y DirectWrite.
+        let d3d = if grafica { tarjeta().ok() } else { None };
+        match d3d {
+            Some(d3d) => Self::con(ventana, d3d, true),
+            None => Self::con(ventana, dispositivo(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT)?, false),
+        }
+    }
+
+    fn con(ventana: HWND, d3d: ID3D11Device, grafica: bool) -> Result<Self> {
+        // SAFETY: creación estándar de Direct2D, DirectWrite y la cadena de la ventana.
         unsafe {
-            let marcas = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-            let mut d3d = None;
-            let crear = |tipo, marcas, salida: &mut Option<ID3D11Device>| {
-                D3D11CreateDevice(None, tipo, HMODULE::default(), marcas, None, D3D11_SDK_VERSION, Some(salida), None, None)
-            };
-            if !grafica || crear(D3D_DRIVER_TYPE_HARDWARE, marcas, &mut d3d).is_err() {
-                crear(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut d3d)?;
-            }
-            let d3d: ID3D11Device = d3d.ok_or_else(windows::core::Error::empty)?;
             // El motor de video usa el mismo dispositivo desde sus hilos.
             let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let dxgi: IDXGIDevice = d3d.cast()?;
@@ -74,10 +95,26 @@ impl Gfx {
             let cadena = dxgi_fabrica.CreateSwapChainForHwnd(&d3d, ventana, &desc, None, None)?;
             let pincel = ctx.CreateSolidColorBrush(&color([1.0; 3]), None)?;
             let texto = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let g = Self { d3d, ctx, cadena: Some(cadena), ventana, grafica, texto, pincel, formatos: HashMap::new() };
+            let g = Self { d3d, ctx, cadena: Some(cadena), ventana, grafica, lista: None, texto, pincel, formatos: HashMap::new() };
             g.destino()?;
             Ok(g)
         }
+    }
+
+    /// Arranca la tarjeta gráfica en otro hilo mientras se decodifica la primera foto.
+    /// Avisa a la ventana con `WM_GRAFICA`, y entonces toca `acelerar`.
+    pub fn preparar(&mut self) {
+        let (enviar, lista) = std::sync::mpsc::channel();
+        let ventana = self.ventana.0 as isize;
+        std::thread::spawn(move || {
+            if let Ok(d3d) = tarjeta()
+                && enviar.send(Aparato(d3d)).is_ok()
+            {
+                // SAFETY: PostMessage es seguro desde cualquier hilo.
+                unsafe { _ = PostMessageW(Some(HWND(ventana as *mut _)), WM_GRAFICA, WPARAM(0), LPARAM(0)) };
+            }
+        });
+        self.lista = Some(lista);
     }
 
     /// Pasa a la tarjeta gráfica. `true` si cambió: las imágenes anteriores ya no sirven.
@@ -85,6 +122,7 @@ impl Gfx {
         if self.grafica {
             return false;
         }
+        let lista = self.lista.take().and_then(|l| l.try_recv().ok()).map(|a| a.0);
         // SAFETY: la cadena anterior debe soltarse del todo antes de crear otra en la misma ventana.
         unsafe {
             self.ctx.SetTarget(None);
@@ -94,7 +132,11 @@ impl Gfx {
                 c.Flush();
             }
         }
-        match Self::nuevo(self.ventana, true).or_else(|_| Self::nuevo(self.ventana, false)) {
+        let nuevo = match lista {
+            Some(d3d) => Self::con(self.ventana, d3d, true),
+            None => Self::nuevo(self.ventana, true),
+        };
+        match nuevo.or_else(|_| Self::nuevo(self.ventana, false)) {
             Ok(g) => {
                 *self = g;
                 true
@@ -205,14 +247,16 @@ impl Gfx {
     }
 
     /// Pinta `bmp` en `destino`, girado `giro` grados alrededor del centro de `destino`.
-    pub fn imagen(&self, bmp: &ID2D1Bitmap1, destino: D2D_RECT_F, giro: f32, origen: Option<D2D_RECT_F>) {
+    /// `rapido`: mientras se anima sin tarjeta gráfica, el filtro bueno tarda demasiado.
+    pub fn imagen(&self, bmp: &ID2D1Bitmap1, destino: D2D_RECT_F, giro: f32, origen: Option<D2D_RECT_F>, rapido: bool) {
+        let filtro = if rapido && !self.grafica { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
         let centro = windows_numerics::Vector2 { x: (destino.left + destino.right) / 2.0, y: (destino.top + destino.bottom) / 2.0 };
         // SAFETY: dibujo entre `empezar` y `terminar`; la transformación se restaura.
         unsafe {
             if giro != 0.0 {
                 self.ctx.SetTransform(&Matrix3x2::rotation_around(giro, centro));
             }
-            self.ctx.DrawBitmap(bmp, Some(&destino), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, origen.as_ref().map(|o| o as *const _), None);
+            self.ctx.DrawBitmap(bmp, Some(&destino), 1.0, filtro, origen.as_ref().map(|o| o as *const _), None);
             self.ctx.SetTransform(&Matrix3x2::identity());
         }
     }

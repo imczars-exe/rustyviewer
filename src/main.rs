@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod acciones;
+mod carga;
 mod files;
 mod gfx;
 mod media;
@@ -41,6 +42,8 @@ const PASE: usize = 3;
 pub enum Contenido {
     Nada,
     Foto(media::Foto),
+    /// Se está decodificando en el otro hilo.
+    Cargando,
     Video(media::Video),
     Error(String),
 }
@@ -86,6 +89,9 @@ pub struct App {
     pub zoom: f32,
     pub giro: f32,
     pub despl: (f32, f32),
+    /// Zoom y desplazamiento de los que se viene deslizando, y desde cuándo.
+    pub desde: Option<(f32, (f32, f32), Instant)>,
+    cargador: carga::Cargador,
     pub cuadro: usize,
     /// Cuándo toca el cuadro siguiente de una animación.
     toca: Instant,
@@ -250,7 +256,7 @@ impl App {
         let (fx, fy) = (x as f32, y as f32);
         let sobre = fx >= m.left && fx < m.right && fy >= m.top && fy < m.bottom;
         let libre = !matches!(self.zona_en(fx, fy), Some(z) if !matches!(z, Zona::Menu(_) | Zona::Nada));
-        let hay = self.archivo.is_some() && !matches!(self.contenido, Contenido::Nada);
+        let hay = self.archivo.is_some() && !matches!(self.contenido, Contenido::Nada | Contenido::Cargando);
         self.menu = (sobre && libre && hay && !self.recortando).then_some(POINT { x, y });
     }
 
@@ -307,29 +313,24 @@ impl App {
         // Soltar primero el video anterior: deja de sonar aunque el nuevo tarde o falle.
         self.contenido = Contenido::Nada;
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
+        self.desde = None;
         (self.recortando, self.seleccion, self.menu_proporcion, self.menu) = (false, None, false, None);
         self.nombre_nuevo = None;
         let datos = std::fs::metadata(&ruta).ok();
         self.bytes = datos.as_ref().map(|m| m.len());
         self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
         self.serie += 1;
-        if files::es_video(&ruta) && gfx.acelerar() {
-            // Las miniaturas eran del dibujo anterior: se vuelven a pedir.
-            self.miniaturas.clear();
-        }
-        let abierto = if files::es_video(&ruta) {
-            media::Video::abrir(gfx, self.ventana, &ruta, self.serie, self.volumen, self.silencio).map(Contenido::Video)
+        if files::es_video(&ruta) {
+            if gfx.acelerar() {
+                // Las miniaturas eran del dibujo anterior: se vuelven a pedir.
+                self.miniaturas.clear();
+            }
+            let abierto = media::Video::abrir(gfx, self.ventana, &ruta, self.serie, self.volumen, self.silencio).map(Contenido::Video);
+            self.contenido = abierto.unwrap_or_else(|_| Contenido::Error(files::nombre(&ruta)));
+            self.ajustar_video();
         } else {
-            media::foto(gfx, &ruta).map(Contenido::Foto)
-        };
-        self.contenido = abierto.unwrap_or_else(|_| Contenido::Error(files::nombre(&ruta)));
-        if let Contenido::Foto(f) = &self.contenido
-            && f.animada()
-        {
-            self.toca = Instant::now() + Duration::from_millis(f.cuadros[0].1.into());
-            despertar(self.ventana, self.toca, self.serie);
+            self.contenido = Contenido::Cargando;
         }
-        self.ajustar_video();
         let cambia_carpeta = self.explorando.is_some() || self.archivo.as_ref().and_then(|a| a.parent()) != ruta.parent();
         let titulo = format!("rustyviewer - {}", files::nombre(&ruta));
         self.archivo = Some(ruta);
@@ -339,10 +340,75 @@ impl App {
             self.releer();
         }
         self.anotar();
+        // Con la carpeta ya leída se sabe cuáles son las vecinas.
+        self.cargar(gfx);
         // SAFETY: cambiar el título no reentra en el estado (el mensaje lo atiende DefWindowProc).
         unsafe {
             let _ = SetWindowTextW(self.ventana, &HSTRING::from(titulo));
         }
+    }
+
+    /// Pide la foto abierta y sus vecinas, y la pone si ya está.
+    fn cargar(&mut self, gfx: &mut gfx::Gfx) {
+        let Some(ruta) = self.archivo.clone().filter(|p| !files::es_video(p)) else { return };
+        let vecinas: Vec<PathBuf> = self
+            .posicion()
+            .into_iter()
+            .flat_map(|i| [1, -1].map(|paso| files::vecino(i, paso, self.archivos.len())))
+            .flatten()
+            .filter_map(|j| self.archivos.get(j))
+            .filter(|p| **p != ruta && !files::es_video(p))
+            .cloned()
+            .collect();
+        self.cargador.pedir(&ruta, &vecinas);
+        self.poner(gfx);
+    }
+
+    /// Si la foto que se espera ya está decodificada, pasa a verse.
+    fn poner(&mut self, gfx: &mut gfx::Gfx) -> bool {
+        if !matches!(self.contenido, Contenido::Cargando) {
+            return false;
+        }
+        let Some(ruta) = self.archivo.clone() else { return false };
+        // Mientras se dibuja por software se guardan: al llegar la tarjeta hay que volver a subirlas.
+        let Some(d) = self.cargador.tomar(&ruta, gfx.grafica) else { return false };
+        let abierto = match &*d {
+            media::Decodificada::Fija(f) => media::subir(gfx, f),
+            media::Decodificada::Otra => media::foto(gfx, &ruta),
+            media::Decodificada::Rota => Err(Error::empty()),
+        };
+        self.contenido = abierto.map_or_else(|_| Contenido::Error(files::nombre(&ruta)), Contenido::Foto);
+        if let Contenido::Foto(f) = &self.contenido
+            && f.animada()
+        {
+            self.toca = Instant::now() + Duration::from_millis(f.cuadros[0].1.into());
+            despertar(self.ventana, self.toca, self.serie);
+        }
+        // El marco de recorte se puso sin saber las medidas.
+        if self.recortando {
+            self.marco_inicial();
+        }
+        true
+    }
+
+    /// El zoom y desplazamiento que toca dibujar ahora.
+    pub fn vista_zoom(&mut self) -> (f32, (f32, f32)) {
+        if let Some((z, d, cuando)) = self.desde {
+            let t = cuando.elapsed().as_secs_f32();
+            if t < files::DURA_ZOOM {
+                let f = |a, b| files::deslizar(a, b, t);
+                return (f(z, self.zoom), (f(d.0, self.despl.0), f(d.1, self.despl.1)));
+            }
+            self.desde = None;
+        }
+        (self.zoom, self.despl)
+    }
+
+    /// Cambia el zoom deslizándose desde donde se ve ahora.
+    fn acercar(&mut self, zoom: f32, despl: (f32, f32)) {
+        let (z, d) = self.vista_zoom();
+        (self.zoom, self.despl) = (zoom, despl);
+        self.desde = Some((z, d, Instant::now()));
     }
 
     /// Tras borrar: pasa al siguiente (o al anterior). Si el archivo sigue ahí, lo vuelve a abrir.
@@ -475,9 +541,9 @@ impl App {
             Zona::Maximizar => return Some(Accion::Maximizar),
             Zona::Cerrar => return Some(Accion::Cerrar),
             Zona::Completa => return Some(Accion::Completa),
-            Zona::Alejar => self.zoom = (self.zoom - 0.25).max(-3.0),
-            Zona::Acercar => self.zoom = (self.zoom + 0.25).min(5.0),
-            Zona::Ajustar => (self.zoom, self.despl) = (0.0, (0.0, 0.0)),
+            Zona::Alejar => self.acercar((self.zoom - 0.25).max(-3.0), self.despl),
+            Zona::Acercar => self.acercar((self.zoom + 0.25).min(5.0), self.despl),
+            Zona::Ajustar => self.acercar(0.0, (0.0, 0.0)),
             Zona::Girar => self.girar(),
             Zona::Recortar => self.alternar_recorte(),
             Zona::Cancelar => self.alternar_recorte(),
@@ -549,7 +615,7 @@ impl App {
         } else if sobre(self.area_volumen) || matches!(self.contenido, Contenido::Video(_)) {
             self.poner_volumen(self.volumen + 0.05 * pasos.signum() as f64, false);
         } else {
-            self.zoom = (self.zoom + 0.1 * pasos.signum()).clamp(-3.0, 5.0);
+            self.acercar((self.zoom + 0.1 * pasos.signum()).clamp(-3.0, 5.0), self.despl);
         }
     }
 
@@ -916,7 +982,8 @@ unsafe fn preguntar_destino(h: HWND, propuesto: &Path) -> Option<PathBuf> {
 /// Manda el archivo abierto a la Papelera. Los avisos de Windows atienden mensajes,
 /// así que aquí no se puede tener el estado prestado mientras se muestran.
 unsafe fn eliminar(h: HWND) {
-    let Some(ruta) = con_estado(|e| e.app.archivo.clone().filter(|p| p.is_file())).flatten() else {
+    // Lo que aún no se ha visto no se borra.
+    let Some(ruta) = con_estado(|e| e.app.archivo.clone().filter(|p| p.is_file() && !matches!(e.app.contenido, Contenido::Cargando))).flatten() else {
         return;
     };
     // Un video abierto tiene el archivo cogido: se suelta antes de moverlo.
@@ -1114,6 +1181,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         return;
                     }
                     if let Some((px, py)) = a.agarre {
+                        // Al arrastrar, la foto sigue al ratón sin deslizarse.
+                        a.desde = None;
                         a.despl = (a.despl.0 + x - px, a.despl.1 + y - py);
                         a.agarre = Some((x, y));
                     }
@@ -1226,8 +1295,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_TIMER if w.0 == PASE => {
                 con_estado(|e| {
-                    // Un video se ve entero antes de pasar.
-                    if !matches!(&e.app.contenido, Contenido::Video(v) if v.reproduciendo()) {
+                    // Un video se ve entero antes de pasar, y una foto no pasa sin haberse visto.
+                    if !matches!(&e.app.contenido, Contenido::Video(v) if v.reproduciendo()) && !matches!(e.app.contenido, Contenido::Cargando) {
                         e.app.saltar(&mut e.gfx, 1);
                     }
                 });
@@ -1284,6 +1353,37 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                     repintar_interfaz(h, &e.app);
                 });
+                return LRESULT(0);
+            }
+            carga::WM_CARGADA => {
+                let puesta = con_estado(|e| {
+                    let puesta = e.app.poner(&mut e.gfx);
+                    // Lo que llegó era otra cosa: si la que falta no está en camino, se vuelve a pedir.
+                    if !puesta && matches!(e.app.contenido, Contenido::Cargando) {
+                        e.app.cargar(&mut e.gfx);
+                    }
+                    puesta
+                });
+                if puesta == Some(true) {
+                    repintar(h);
+                }
+                return LRESULT(0);
+            }
+            gfx::WM_GRAFICA => {
+                con_estado(|e| {
+                    if !e.gfx.acelerar() {
+                        return;
+                    }
+                    // Lo subido era del dibujo anterior.
+                    e.app.miniaturas.clear();
+                    if matches!(e.app.contenido, Contenido::Foto(_)) {
+                        e.app.serie += 1;
+                        e.app.cuadro = 0;
+                        e.app.contenido = Contenido::Cargando;
+                        e.app.cargar(&mut e.gfx);
+                    }
+                });
+                repintar(h);
                 return LRESULT(0);
             }
             media::WM_MINIATURA => {
@@ -1345,7 +1445,7 @@ unsafe fn bucle(h: HWND) {
                 Contenido::Video(v) if v.reproduciendo() => {
                     true
                 }
-                _ => false,
+                _ => e.app.desde.is_some(),
             }) == Some(true);
             if en_marcha && !IsIconic(h).as_bool() {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1358,8 +1458,8 @@ unsafe fn bucle(h: HWND) {
                 // Un temporizador de pocos ms dura en realidad hasta 16: los cuadros llegaban a destiempo.
                 con_estado(|e| e.gfx.esperar_refresco());
                 let nuevo = con_estado(|e| match &mut e.app.contenido {
-                    Contenido::Video(v) => v.hay_cuadro_nuevo(),
-                    _ => false,
+                    Contenido::Video(v) if v.reproduciendo() => v.hay_cuadro_nuevo() || e.app.desde.is_some(),
+                    _ => e.app.desde.is_some(),
                 });
                 if nuevo == Some(true) {
                     repintar(h);
@@ -1433,6 +1533,8 @@ fn main() -> Result<()> {
             zoom: 0.0,
             giro: 0.0,
             despl: (0.0, 0.0),
+            desde: None,
+            cargador: carga::Cargador::nuevo(h),
             cuadro: 0,
             toca: Instant::now(),
             volumen: recordado.0,
@@ -1464,7 +1566,11 @@ fn main() -> Result<()> {
             posicion_guardada: Default::default(),
         };
         app.mirar_aspecto();
-        let mut gfx = gfx::Gfx::nuevo(h, archivo.as_deref().is_some_and(files::es_video))?;
+        let es_video = archivo.as_deref().is_some_and(files::es_video);
+        let mut gfx = gfx::Gfx::nuevo(h, es_video)?;
+        if !es_video {
+            gfx.preparar();
+        }
         if let Some(a) = archivo {
             if a.is_dir() {
                 app.explorar(Some(a));
@@ -1473,6 +1579,11 @@ fn main() -> Result<()> {
             }
         } else if let Some(d) = files::imagenes() {
             app.explorar(Some(d));
+        }
+        // Una foto pequeña está en nada: se espera un poco para no enseñar la ventana vacía.
+        if matches!(app.contenido, Contenido::Cargando) {
+            app.cargador.esperar(Duration::from_millis(80));
+            app.poner(&mut gfx);
         }
         ESTADO.with(|e| *e.borrow_mut() = Some(Estado { app, gfx }));
         // Recalcula el marco sin barra de título antes de mostrar.

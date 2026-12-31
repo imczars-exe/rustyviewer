@@ -616,8 +616,27 @@ impl Aspecto {
     }
 }
 
+/// Cuánto dura el deslizamiento del zoom, en segundos.
+pub const DURA_ZOOM: f32 = 0.12;
+
+/// Punto entre `a` y `b` a los `t` segundos de empezar, frenando al llegar.
+pub fn deslizar(a: f32, b: f32, t: f32) -> f32 {
+    let p = 1.0 - (t / DURA_ZOOM).clamp(0.0, 1.0);
+    b + (a - b) * p * p * p
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn el_zoom_se_desliza_y_llega_justo() {
+        use super::{DURA_ZOOM, deslizar};
+        assert_eq!(deslizar(1.0, 2.0, 0.0), 1.0);
+        assert_eq!(deslizar(1.0, 2.0, DURA_ZOOM), 2.0);
+        assert_eq!(deslizar(1.0, 2.0, 9.0), 2.0);
+        let medio = deslizar(1.0, 2.0, DURA_ZOOM / 2.0);
+        assert!(medio > 1.5 && medio < 2.0);
+    }
+
     #[test]
     fn renombrar_no_pisa_y_conserva_la_extension() {
         use super::{renombrado, renombrar};

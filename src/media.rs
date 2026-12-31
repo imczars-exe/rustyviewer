@@ -19,6 +19,9 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BSTR, Error, GUID, HSTRING, Interface, PCWSTR, Result, w};
 use windows_core::implement;
+use zune_core::bytestream::ZCursor;
+use zune_core::options::DecoderOptions;
+use zune_png::PngDecoder;
 
 /// Memoria máxima para los cuadros de un GIF animado.
 const MAX_GIF: usize = 256 << 20;
@@ -254,6 +257,128 @@ unsafe fn principal(dec: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode> {
     }
 }
 
+/// Lado mayor de lo que se decodifica: el de las texturas de Direct3D 11.
+const LADO: u32 = 16_384;
+
+/// Una foto fija ya decodificada, lista para subirla al dibujo desde el hilo de la ventana.
+pub struct Fija {
+    pub ancho: u32,
+    pub alto: u32,
+    pub giro: f32,
+    /// BGRA premultiplicado.
+    pub bgra: Vec<u8>,
+}
+
+pub enum Decodificada {
+    Fija(Fija),
+    /// GIF, WebP o AVIF animado: lo abre `foto` en el hilo de la ventana.
+    Otra,
+    /// No se pudo abrir.
+    Rota,
+}
+
+/// Ancho y alto, leyendo solo la cabecera.
+pub fn medidas(ruta: &Path) -> Option<(u32, u32)> {
+    let wic = fabrica().ok()?;
+    let (mut ancho, mut alto) = (0, 0);
+    // SAFETY: decodificador local y salidas locales.
+    unsafe {
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        dec.GetFrame(0).ok()?.GetSize(&mut ancho, &mut alto).ok()?;
+    }
+    Some((ancho, alto))
+}
+
+/// Decodifica sin tocar el dibujo, para hacerlo en otro hilo.
+pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
+    let wic = fabrica()?;
+    // SAFETY: decodificación con objetos locales.
+    unsafe {
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let formato = dec.GetContainerFormat()?;
+        let varios = dec.GetFrameCount()? > 1;
+        if (varios && (formato == GUID_ContainerFormatGif || formato == GUID_ContainerFormatWebp))
+            || (formato == GUID_ContainerFormatHeif && std::fs::read(ruta).is_ok_and(|d| es_secuencia(&d)))
+        {
+            return Ok(Decodificada::Otra);
+        }
+        let cuadro = principal(&dec)?;
+        let giro = giro(&cuadro);
+        // El decodificador de PNG de Windows tarda el doble; si el otro no puede, se usa el de Windows.
+        let rapido = (formato == GUID_ContainerFormatPng).then(|| png(ruta)).flatten();
+        let (ancho, alto, bgra) = match rapido {
+            Some(r) => r,
+            None => pixeles(&wic, &cuadro.cast()?, LADO)?,
+        };
+        Ok(Decodificada::Fija(Fija { ancho, alto, giro, bgra }))
+    }
+}
+
+/// El giro que apuntó la cámara (EXIF).
+unsafe fn giro(cuadro: &IWICBitmapFrameDecode) -> f32 {
+    // SAFETY: consulta a un cuadro propio.
+    let orientacion = unsafe { cuadro.GetMetadataQueryReader().ok().and_then(|m| numero(&m, w!("System.Photo.Orientation"))) };
+    match orientacion {
+        Some(3) => 180.0,
+        Some(6) => 90.0,
+        Some(8) => 270.0,
+        _ => 0.0,
+    }
+}
+
+/// PNG con `zune-png`. `None` si no puede (roto, o más grande que `LADO`).
+fn png(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let datos = std::fs::read(ruta).ok()?;
+    // Un archivo trucado no debe llevarse el hilo que decodifica.
+    std::panic::catch_unwind(|| {
+        let opciones = DecoderOptions::default().png_set_strip_to_8bit(true).png_set_add_alpha_channel(true).set_max_width(LADO as usize).set_max_height(LADO as usize);
+        let mut dec = PngDecoder::new_with_options(ZCursor::new(datos.as_slice()), opciones);
+        let mut puntos = dec.decode_raw().ok()?;
+        let (ancho, alto) = dec.dimensions()?;
+        let canales = dec.colorspace()?.num_components();
+        let total = ancho.checked_mul(alto)?;
+        if total == 0 || puntos.len() != total.checked_mul(canales)? {
+            return None;
+        }
+        if canales == 2 {
+            puntos = puntos.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+        } else if canales != 4 {
+            return None;
+        }
+        // RGBA a BGRA premultiplicado, repartido entre los núcleos.
+        let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let trozo = total.div_ceil(nucleos) * 4;
+        std::thread::scope(|s| {
+            for parte in puntos.chunks_mut(trozo) {
+                s.spawn(move || premultiplicar(parte, canales == 4));
+            }
+        });
+        Some((ancho as u32, alto as u32, puntos))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Cambia rojo por azul (`cambiar`) y multiplica el color por la transparencia, como hace WIC.
+fn premultiplicar(puntos: &mut [u8], cambiar: bool) {
+    for p in puntos.chunks_exact_mut(4) {
+        if cambiar {
+            p.swap(0, 2);
+        }
+        let a = p[3] as u16;
+        if a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+pub fn subir(gfx: &Gfx, f: &Fija) -> Result<Foto> {
+    Ok(Foto { cuadros: vec![(gfx.bitmap(f.ancho, f.alto, &f.bgra)?, 0)], ancho: f.ancho, alto: f.alto, giro: f.giro, animacion: None })
+}
+
+/// Las animadas; una fija que llegue aquí también se abre.
 pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
@@ -269,16 +394,7 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
         if let Ok(f) = animada(gfx, &wic, ruta, &formato, cuantos, &cuadro) {
             return Ok(f);
         }
-        let giro = cuadro
-            .GetMetadataQueryReader()
-            .ok()
-            .and_then(|m| numero(&m, w!("System.Photo.Orientation")))
-            .map_or(0.0, |o| match o {
-                3 => 180.0,
-                6 => 90.0,
-                8 => 270.0,
-                _ => 0.0,
-            });
+        let giro = giro(&cuadro);
         let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
         Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro, animacion: None })
     }
@@ -616,6 +732,65 @@ pub fn hilo_miniaturas(ventana: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<
 
 #[cfg(test)]
 mod tests {
+    /// El decodificador rápido debe dar los mismos píxeles que el de Windows.
+    #[test]
+    fn el_png_rapido_da_lo_mismo_que_windows() {
+        use super::*;
+        // SAFETY: COM en el hilo de la prueba; objetos locales.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic = fabrica().unwrap();
+            let (ancho, alto) = (67u32, 13u32);
+            let formatos = [
+                (GUID_WICPixelFormat32bppBGRA, 4),
+                (GUID_WICPixelFormat24bppBGR, 3),
+                (GUID_WICPixelFormat8bppGray, 1),
+                (GUID_WICPixelFormat48bppRGB, 6),
+                (GUID_WICPixelFormat64bppRGBA, 8),
+                (GUID_WICPixelFormatBlackWhite, 0),
+            ];
+            for (n, (formato, por_punto)) in formatos.into_iter().enumerate() {
+                let ruta = std::env::temp_dir().join(format!("rustyviewer-png-{n}-{}.png", std::process::id()));
+                let paso = if por_punto == 0 { ancho.div_ceil(8) } else { ancho * por_punto };
+                let datos: Vec<u8> = (0..paso * alto).map(|i| (i * 37 % 251) as u8).collect();
+                {
+                    let flujo = wic.CreateStream().unwrap();
+                    flujo.InitializeFromFilename(&HSTRING::from(ruta.as_path()), GENERIC_WRITE.0).unwrap();
+                    let cod = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+                    cod.Initialize(&flujo, WICBitmapEncoderNoCache).unwrap();
+                    let mut cuadro = None;
+                    cod.CreateNewFrame(&mut cuadro, std::ptr::null_mut()).unwrap();
+                    let cuadro = cuadro.unwrap();
+                    cuadro.Initialize(None).unwrap();
+                    cuadro.SetSize(ancho, alto).unwrap();
+                    let mut pide = formato;
+                    cuadro.SetPixelFormat(&mut pide).unwrap();
+                    assert_eq!(pide, formato, "formato {n}");
+                    cuadro.WritePixels(alto, paso, &datos).unwrap();
+                    cuadro.Commit().unwrap();
+                    cod.Commit().unwrap();
+                }
+                let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta.as_path()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
+                let de_windows = pixeles(&wic, &dec.GetFrame(0).unwrap().cast().unwrap(), LADO).unwrap();
+                let rapido = png(&ruta).expect("zune-png no pudo");
+                assert_eq!((rapido.0, rapido.1), (de_windows.0, de_windows.1), "formato {n}");
+                // En 16 bits cada uno redondea a su manera: se admite una diferencia de 1.
+                let peor = rapido.2.iter().zip(&de_windows.2).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(peor <= 1, "formato {n}: difiere en {peor}");
+                drop(dec);
+                let _ = std::fs::remove_file(ruta);
+            }
+        }
+    }
+
+    #[test]
+    fn un_png_roto_no_tumba_nada() {
+        let ruta = std::env::temp_dir().join(format!("rustyviewer-roto-{}.png", std::process::id()));
+        std::fs::write(&ruta, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10").unwrap();
+        assert!(super::png(&ruta).is_none());
+        let _ = std::fs::remove_file(ruta);
+    }
+
     #[test]
     fn guardar_encima_del_original_no_lo_destruye() {
         use windows::Win32::System::Com::*;
