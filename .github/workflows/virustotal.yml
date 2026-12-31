@@ -1,0 +1,49 @@
+# Uploads a release zip to VirusTotal and links the report in the release notes.
+# Needs the VT_API_KEY secret (a free VirusTotal key); without it, it does nothing.
+name: virustotal
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.3.0
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan the release zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$VT_API_KEY" ]; then echo "::warning::VT_API_KEY is not set: nothing was scanned."; exit 0; fi
+          gh release download "$TAG" --pattern '*.zip'
+          zip=$(ls *.zip)
+          sha=$(sha256sum "$zip" | cut -d' ' -f1)
+          id=$(curl -sSf -H "x-apikey: $VT_API_KEY" -F "file=@$zip" https://www.virustotal.com/api/v3/files | jq -er .data.id)
+          result="analysis still running"
+          # The free key allows 4 requests a minute.
+          for _ in $(seq 20); do
+            sleep "${WAIT:-30}"
+            report=$(curl -sSf -H "x-apikey: $VT_API_KEY" "https://www.virustotal.com/api/v3/analyses/$id") || continue
+            if [ "$(jq -r .data.attributes.status <<< "$report")" = completed ]; then
+              result=$(jq -r '.data.attributes.stats | "\(.malicious + .suspicious) of \(.malicious + .suspicious + .undetected + .harmless) engines flag it"' <<< "$report")
+              break
+            fi
+          done
+          { gh release view "$TAG" --json body --jq .body | grep -v '^VirusTotal: ' || true
+            echo
+            echo "VirusTotal: [$result](https://www.virustotal.com/gui/file/$sha)"
+          } > notes.md
+          gh release edit "$TAG" --notes-file notes.md
+          echo "VirusTotal: $result" >> "$GITHUB_STEP_SUMMARY"

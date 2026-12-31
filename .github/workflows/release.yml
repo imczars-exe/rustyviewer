@@ -22,3 +22,9 @@ jobs:
           Compress-Archive -LiteralPath target\release\rustyviewer.exe, LICENSE, LICENCIAS-RUST.txt -DestinationPath $zip
           "sha256: $((Get-FileHash $zip).Hash.ToLower())  bytes: $((Get-Item $zip).Length)"
           gh release create $env:GITHUB_REF_NAME $zip --title $env:GITHUB_REF_NAME --generate-notes
+  virustotal:
+    needs: windows
+    uses: ./.github/workflows/virustotal.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
