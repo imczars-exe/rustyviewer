@@ -111,6 +111,8 @@ pub struct App {
     pub area_lista: Option<D2D_RECT_F>,
     pub area_volumen: Option<D2D_RECT_F>,
     pub area_media: D2D_RECT_F,
+    /// Cuánto se amplía la foto respecto a sus píxeles (1.0 = tamaño real).
+    pub ampliacion: f32,
     pub pista_volumen: (f32, f32),
     pub pista_tiempo: (f32, f32),
     miniaturas: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
@@ -411,6 +413,15 @@ impl App {
         self.desde = Some((z, d, Instant::now()));
     }
 
+    /// Acerca o aleja `pasos` sin mover lo que hay en `punto` (o en el centro).
+    fn zoom_en(&mut self, pasos: f32, punto: Option<(f32, f32)>) {
+        // Alejar llega hasta como se abrió, no más.
+        let nuevo = (self.zoom + pasos).clamp(0.0, 5.0);
+        let m = self.area_media;
+        let ancla = punto.map_or((0.0, 0.0), |(x, y)| (x - (m.left + m.right) / 2.0, y - (m.top + m.bottom) / 2.0));
+        self.acercar(nuevo, files::anclar(self.despl, ancla, 2f32.powf(nuevo - self.zoom)));
+    }
+
     /// Tras borrar: pasa al siguiente (o al anterior). Si el archivo sigue ahí, lo vuelve a abrir.
     fn tras_eliminar(&mut self, gfx: &mut gfx::Gfx, ruta: PathBuf) {
         if ruta.exists() {
@@ -541,8 +552,8 @@ impl App {
             Zona::Maximizar => return Some(Accion::Maximizar),
             Zona::Cerrar => return Some(Accion::Cerrar),
             Zona::Completa => return Some(Accion::Completa),
-            Zona::Alejar => self.acercar((self.zoom - 0.25).max(-3.0), self.despl),
-            Zona::Acercar => self.acercar((self.zoom + 0.25).min(5.0), self.despl),
+            Zona::Alejar => self.zoom_en(-0.25, None),
+            Zona::Acercar => self.zoom_en(0.25, None),
             Zona::Ajustar => self.acercar(0.0, (0.0, 0.0)),
             Zona::Girar => self.girar(),
             Zona::Recortar => self.alternar_recorte(),
@@ -615,7 +626,8 @@ impl App {
         } else if sobre(self.area_volumen) || matches!(self.contenido, Contenido::Video(_)) {
             self.poner_volumen(self.volumen + 0.05 * pasos.signum() as f64, false);
         } else {
-            self.acercar((self.zoom + 0.1 * pasos.signum()).clamp(-3.0, 5.0), self.despl);
+            let punto = (x >= 0.0).then_some((x, y));
+            self.zoom_en(0.1 * pasos.signum(), punto);
         }
     }
 
@@ -686,6 +698,9 @@ impl App {
             VK_ESCAPE if self.recortando => self.alternar_recorte(),
             VK_F => return Some(Accion::Completa),
             VK_I => self.info = !self.info,
+            VK_ADD | VK_OEM_PLUS => self.zoom_en(0.25, None),
+            VK_SUBTRACT | VK_OEM_MINUS => self.zoom_en(-0.25, None),
+            VK_0 | VK_NUMPAD0 => self.acercar(0.0, (0.0, 0.0)),
             VK_DELETE => return Some(Accion::Eliminar),
             VK_ESCAPE if self.completa => return Some(Accion::Completa),
             // Con la lista a la vista solo se cierra el archivo; abierto suelto, el programa.
@@ -1155,6 +1170,14 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return LRESULT(0);
             }
+            WM_GETMINMAXINFO => {
+                // Más pequeña, los botones se amontonan y el menú no cabe.
+                let e = GetDpiForWindow(h) as f32 / 96.0 * ZOOM;
+                let tope = &mut (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize;
+                tope.x = ((640.0 * e) as i32).min(GetSystemMetrics(SM_CXMAXIMIZED));
+                tope.y = ((560.0 * e) as i32).min(GetSystemMetrics(SM_CYMAXIMIZED));
+                return LRESULT(0);
+            }
             WM_NCHITTEST => return LRESULT(zona_no_cliente(h, l) as isize),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1328,7 +1351,9 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_TIMER => {
                 con_estado(|e| {
                     let quieto = e.app.completa && !e.app.controles_visibles();
-                    if e.app.mirar_aspecto() || quieto {
+                    // Con el ratón parado sobre un icono sale su nombre.
+                    let parado = (0.4..1.0).contains(&e.app.movido.elapsed().as_secs_f32());
+                    if e.app.mirar_aspecto() || quieto || parado {
                         repintar(h);
                     }
                     // Con el ratón quieto no llega WM_SETCURSOR: el cursor se oculta desde aquí.
@@ -1569,6 +1594,7 @@ fn main() -> Result<()> {
             area_lista: None,
             area_volumen: None,
             area_media: Default::default(),
+            ampliacion: 1.0,
             pista_volumen: (0.0, 1.0),
             pista_tiempo: (0.0, 1.0),
             miniaturas: HashMap::new(),

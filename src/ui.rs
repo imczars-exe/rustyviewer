@@ -160,6 +160,43 @@ impl Lienzo<'_> {
         v
     }
 
+    /// El nombre del icono bajo el ratón, cuando lleva un momento quieto.
+    fn pista(&mut self, ancho: f32, alto: f32) {
+        if self.app.arrastre.is_some() || self.app.movido.elapsed().as_secs_f32() < 0.4 {
+            return;
+        }
+        let (x, y) = self.app.raton;
+        let Some((r, z)) = self.app.zonas.iter().rev().find(|(r, _)| dentro(r, x, y)).cloned() else { return };
+        let t = self.app.textos();
+        let nombre = match z {
+            Zona::Lista => t.archivos,
+            Zona::Atras => t.atras,
+            Zona::Adelante => t.adelante,
+            Zona::Anterior => t.anterior,
+            Zona::Siguiente => t.siguiente,
+            Zona::Alejar => t.alejar,
+            Zona::Acercar => t.acercar,
+            Zona::Ajustar => t.ajustar,
+            Zona::Completa => t.completa,
+            Zona::Girar => t.girar,
+            Zona::Recortar => t.recortar,
+            Zona::Info => t.info,
+            Zona::Pausa => t.pausa,
+            Zona::Silencio => t.silencio,
+            Zona::Repetir => t.repetir,
+            _ => return,
+        };
+        let medida = 12.0 * self.app.escala * self.app.aspecto.escala_texto;
+        let w = self.g.ancho_texto(nombre, &self.app.aspecto.letra, medida) + self.px(18.0);
+        let h = self.px(26.0);
+        let x0 = ((r.left + r.right - w) / 2.0).min(ancho - w - self.px(4.0)).max(self.px(4.0));
+        let y0 = if r.bottom + h + self.px(6.0) < alto { r.bottom + self.px(6.0) } else { r.top - h - self.px(6.0) };
+        let caja = rect(x0, y0, x0 + w, y0 + h);
+        self.panel(caja, self.px(6.0));
+        let color = self.app.aspecto.texto;
+        self.texto(nombre, 12.0, caja, color, Alinear::Centro);
+    }
+
     /// Velo fuera de la selección, marco con tiradores y, al arrastrar, cuadrícula y medidas.
     fn seleccion(&mut self) {
         let Some(s) = self.app.seleccion.filter(|_| self.app.recortando) else { return };
@@ -423,6 +460,7 @@ impl Lienzo<'_> {
     fn lateral(&mut self, x1: f32, y0: f32, y1: f32) {
         let a = self.app.aspecto.clone();
         self.panel(rect(self.px(8.0), y0, x1, y1), self.px(14.0));
+        self.zona(rect(self.px(8.0), y0, x1, y1), Zona::Nada);
         let h = self.px(12.0);
         self.texto(self.app.textos().archivos, 13.0, rect(self.px(20.0), y0 + self.px(18.0) - h, x1, y0 + self.px(18.0) + h), a.tenue, Alinear::Izquierda);
         let (arriba, fila) = (y0 + self.px(34.0), self.px(40.0));
@@ -508,6 +546,9 @@ impl Lienzo<'_> {
         if let Some(b) = self.app.bytes {
             partes.push(files::peso(b));
         }
+        if w > 0 && matches!(self.app.contenido, Contenido::Foto(_)) {
+            partes.push(format!("{:.0}%", self.app.ampliacion * 100.0));
+        }
         self.texto(&partes.join("    "), 12.0, r, tenue, Alinear::Derecha);
     }
 
@@ -528,6 +569,9 @@ impl Lienzo<'_> {
 
     fn informacion(&mut self, r: D2D_RECT_F) {
         self.panel(r, self.px(14.0));
+        self.zona(r, Zona::Nada);
+        // Con la carpeta muy larga y la ventana baja, lo que no quepa no se sale del panel.
+        self.g.recortar(r);
         let a = self.app.aspecto.clone();
         let t = self.app.textos();
         let (x0, x1) = (r.left + self.px(16.0), r.right - self.px(16.0));
@@ -565,6 +609,7 @@ impl Lienzo<'_> {
             self.texto(s, 13.0, b, a.texto, Alinear::Centro);
             y += self.px(40.0);
         }
+        self.g.soltar_recorte();
     }
 
     fn deslizador(&mut self, x0: f32, x1: f32, y: f32, f: f32) {
@@ -760,7 +805,15 @@ impl Lienzo<'_> {
         let (vw, vh) = if tumbada { (h, w) } else { (w, h) };
         let (aw, ah) = (area.right - area.left, area.bottom - area.top);
         let (zoom, despl) = self.app.vista_zoom();
-        let e = (aw / vw as f32).min(ah / vh as f32) * 2f32.powf(zoom);
+        // Un video llena el hueco y el recorte necesita sitio para sus tiradores; una foto pequeña, no.
+        let estirar = self.app.recortando || matches!(self.app.contenido, Contenido::Video(_));
+        let (vw, vh) = (vw as f32, vh as f32);
+        let base = files::encaje((vw, vh), (aw, ah), estirar);
+        let e = base * 2f32.powf(zoom);
+        let meta = base * 2f32.powf(self.app.zoom);
+        self.app.ampliacion = meta;
+        self.app.despl = files::limitar(self.app.despl, (vw * meta, vh * meta), (aw, ah));
+        let despl = files::limitar(despl, (vw * e, vh * e), (aw, ah));
         let (dw, dh) = (w as f32 * e, h as f32 * e);
         let (cx, cy) = ((area.left + area.right) / 2.0 + despl.0, (area.top + area.bottom) / 2.0 + despl.1);
         self.g.recortar(area);
@@ -815,11 +868,15 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
         let (cabeza, pie) = (l.px(52.0), l.px(36.0));
         l.app.cabeza = cabeza;
         let video = matches!(l.app.contenido, Contenido::Video(_));
-        let lado = if l.app.paneles && !vacio && ancho >= l.px(600.0) { l.px(264.0) } else { 0.0 };
+        let lista = if l.app.paneles && !vacio { l.px(264.0) } else { 0.0 };
         let barra = if video { l.px(44.0) } else { 0.0 };
         let m = l.px(8.0);
-        let info = if l.app.info && l.app.archivo.is_some() && ancho - lado >= l.px(600.0) { l.px(280.0) } else { 0.0 };
-        let derecha = if info > 0.0 { ancho - info - m } else { ancho };
+        let info = if l.app.info && l.app.archivo.is_some() { l.px(280.0) } else { 0.0 };
+        // Si los paneles no dejan sitio a la foto (o a la barra del video), flotan encima.
+        let flota = ancho - lista - info < l.px(if video { 520.0 } else { 260.0 });
+        let lado = if flota { 0.0 } else { lista };
+        let derecha = if info > 0.0 && !flota { ancho - info - m } else { ancho };
+        let fondo = alto - pie - if flota { barra } else { 0.0 };
         let hueco = if l.app.recortando { l.px(56.0) } else { 0.0 };
         let aire = if l.app.recortando { m } else { 0.0 };
         let area = rect(lado + m + aire, cabeza + m + aire, derecha - m - aire, alto - pie - barra - m - hueco - aire);
@@ -837,8 +894,8 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
             l.flechas(area);
         }
         l.superior(ancho, cabeza);
-        if lado > 0.0 {
-            l.lateral(lado, cabeza, alto - pie);
+        if lista > 0.0 {
+            l.lateral(lista, cabeza, fondo);
         }
         if video {
             let caja = rect(lado + m, alto - pie - barra, derecha - m, alto - pie);
@@ -846,7 +903,7 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
             l.reproduccion(caja.left, caja.right, alto - pie - barra / 2.0);
         }
         if info > 0.0 {
-            l.informacion(rect(derecha, cabeza, ancho - m, alto - pie));
+            l.informacion(rect(ancho - info - m, cabeza, ancho - m, fondo));
         }
         if !vacio {
             l.estado(ancho, alto - pie, alto);
@@ -860,5 +917,6 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     }
     l.renombrando();
     l.menu_contextual(ancho, alto);
+    l.pista(ancho, alto);
     l.g.terminar();
 }

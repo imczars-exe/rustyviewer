@@ -258,6 +258,17 @@ pub struct Textos {
     pub presentacion: &'static str,
     pub no_renombra: &'static str,
     pub fallo: &'static str,
+    pub atras: &'static str,
+    pub adelante: &'static str,
+    pub anterior: &'static str,
+    pub siguiente: &'static str,
+    pub alejar: &'static str,
+    pub acercar: &'static str,
+    pub ajustar: &'static str,
+    pub completa: &'static str,
+    pub pausa: &'static str,
+    pub silencio: &'static str,
+    pub repetir: &'static str,
 }
 
 pub const INGLES: Textos = Textos {
@@ -296,6 +307,17 @@ pub const INGLES: Textos = Textos {
     renombrar: "Rename",
     guardar_giro: "Save rotation",
     presentacion: "Slideshow",
+    atras: "Back",
+    adelante: "Forward",
+    anterior: "Previous",
+    siguiente: "Next",
+    alejar: "Zoom out",
+    acercar: "Zoom in",
+    ajustar: "Fit to window",
+    completa: "Full screen",
+    pausa: "Play or pause",
+    silencio: "Mute",
+    repetir: "Repeat",
     no_renombra: "Could not rename the file.",
     fallo: "Windows could not do that.",
 };
@@ -336,6 +358,17 @@ pub const ESPANOL: Textos = Textos {
     renombrar: "Renombrar",
     guardar_giro: "Guardar giro",
     presentacion: "Presentación",
+    atras: "Atrás",
+    adelante: "Adelante",
+    anterior: "Anterior",
+    siguiente: "Siguiente",
+    alejar: "Alejar",
+    acercar: "Acercar",
+    ajustar: "Ajustar a la ventana",
+    completa: "Pantalla completa",
+    pausa: "Reproducir o pausar",
+    silencio: "Silenciar",
+    repetir: "Repetir",
     no_renombra: "No se pudo cambiar el nombre.",
     fallo: "Windows no pudo hacerlo.",
 };
@@ -376,6 +409,17 @@ pub const COREANO: Textos = Textos {
     renombrar: "이름 바꾸기",
     guardar_giro: "회전 저장",
     presentacion: "슬라이드 쇼",
+    atras: "뒤로",
+    adelante: "앞으로",
+    anterior: "이전",
+    siguiente: "다음",
+    alejar: "축소",
+    acercar: "확대",
+    ajustar: "창에 맞추기",
+    completa: "전체 화면",
+    pausa: "재생/일시 중지",
+    silencio: "음소거",
+    repetir: "반복",
     no_renombra: "이름을 바꿀 수 없습니다.",
     fallo: "Windows에서 작업을 수행할 수 없습니다.",
 };
@@ -625,8 +669,39 @@ pub fn deslizar(a: f32, b: f32, t: f32) -> f32 {
     b + (a - b) * p * p * p
 }
 
+/// Escala a la que se ve la foto sin zoom: cabe entera y, si es más pequeña que el hueco, no se estira.
+pub fn encaje(foto: (f32, f32), hueco: (f32, f32), estirar: bool) -> f32 {
+    let e = (hueco.0 / foto.0).min(hueco.1 / foto.1);
+    if estirar { e } else { e.min(1.0) }
+}
+
+/// No deja arrastrar la foto más allá de sus bordes; si cabe entera en un eje, va centrada.
+pub fn limitar(d: (f32, f32), foto: (f32, f32), hueco: (f32, f32)) -> (f32, f32) {
+    let f = |d: f32, foto: f32, hueco: f32| {
+        let tope = ((foto - hueco) / 2.0).max(0.0);
+        d.clamp(-tope, tope)
+    };
+    (f(d.0, foto.0, hueco.0), f(d.1, foto.1, hueco.1))
+}
+
+/// Desplazamiento nuevo al escalar por `k` sin que se mueva lo que hay bajo `ancla` (desde el centro).
+pub fn anclar(d: (f32, f32), ancla: (f32, f32), k: f32) -> (f32, f32) {
+    (ancla.0 + (d.0 - ancla.0) * k, ancla.1 + (d.1 - ancla.1) * k)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn la_foto_no_se_descoloca() {
+        use super::{anclar, encaje, limitar};
+        assert_eq!(limitar((500.0, -500.0), (100.0, 100.0), (800.0, 600.0)), (0.0, 0.0));
+        assert_eq!(limitar((500.0, -500.0), (1000.0, 700.0), (800.0, 600.0)), (100.0, -50.0));
+        // Lo que está bajo el cursor sigue ahí: (a - d) / escala no cambia.
+        assert_eq!(anclar((10.0, 0.0), (50.0, 20.0), 2.0), (-30.0, -20.0));
+        assert_eq!(encaje((120.0, 90.0), (800.0, 600.0), false), 1.0);
+        assert_eq!(encaje((1600.0, 600.0), (800.0, 600.0), false), 0.5);
+    }
+
     #[test]
     fn el_zoom_se_desliza_y_llega_justo() {
         use super::{DURA_ZOOM, deslizar};
