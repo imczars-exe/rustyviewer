@@ -1050,6 +1050,17 @@ fn fecha(momento: u64) -> String {
     String::from_utf16_lossy(&texto[..(n.max(1) - 1) as usize]).replace(['\u{200E}', '\u{200F}'], "")
 }
 
+/// Esquinas redondeadas y filo de Windows 11: en pantalla completa se verían como un borde.
+unsafe fn marco_de_windows(h: HWND, visible: bool) {
+    let esquinas = if visible { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    let filo: u32 = if visible { DWMWA_COLOR_DEFAULT } else { DWMWA_COLOR_NONE };
+    // SAFETY: atributos de la propia ventana, con su tamaño.
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const esquinas).cast(), size_of_val(&esquinas) as u32);
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&raw const filo).cast(), size_of_val(&filo) as u32);
+    }
+}
+
 unsafe fn pantalla_completa(h: HWND) {
     let Some((entrar, mut guardada)) = con_estado(|e| {
         e.app.completa = !e.app.completa;
@@ -1066,6 +1077,7 @@ unsafe fn pantalla_completa(h: HWND) {
     // SAFETY: cambia estilo y posición de la propia ventana, sin el estado prestado.
     unsafe {
         let estilo = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        marco_de_windows(h, !entrar);
         if entrar {
             guardada.length = size_of::<WINDOWPLACEMENT>() as u32;
             let _ = GetWindowPlacement(h, &mut guardada);
@@ -1133,7 +1145,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         match msg {
             WM_NCCALCSIZE if w.0 != 0 => {
                 // El área cliente ocupa toda la ventana; maximizada, Windows la saca un marco por fuera.
-                if IsZoomed(h).as_bool() {
+                // En pantalla completa sigue constando como maximizada, pero ya no tiene marco que descontar.
+                if IsZoomed(h).as_bool() && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 {
                     let dpi = GetDpiForWindow(h);
                     let marco = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                     let p = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
@@ -1500,8 +1513,7 @@ fn main() -> Result<()> {
             ..Default::default()
         });
         let h = CreateWindowExW(Default::default(), clase, w!("rustyviewer"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 820, None, None, Some(modulo), None)?;
-        let redondas = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const redondas).cast(), size_of_val(&redondas) as u32);
+        marco_de_windows(h, true);
         DragAcceptFiles(h, true);
 
         let (pedir, hechas) = media::hilo_miniaturas(h);
