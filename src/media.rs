@@ -22,7 +22,9 @@ use windows_core::implement;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use jxl::api::{AlphaMode, Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat};
 use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 use zune_png::PngDecoder;
 
 /// Memoria máxima para los cuadros de un GIF animado.
@@ -313,8 +315,14 @@ pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
         }
         let cuadro = principal(&dec)?;
         let giro = giro(&cuadro);
-        // El decodificador de PNG de Windows tarda el doble; si el otro no puede, se usa el de Windows.
-        let rapido = (formato == GUID_ContainerFormatPng).then(|| png(ruta)).flatten();
+        // Con PNG y JPEG progresivo Windows tarda bastante más; si el otro no puede, se usa el de Windows.
+        let rapido = if formato == GUID_ContainerFormatPng {
+            png(ruta)
+        } else if formato == GUID_ContainerFormatJpeg {
+            jpeg_progresivo(ruta)
+        } else {
+            None
+        };
         let (ancho, alto, bgra) = match rapido {
             Some(r) => r,
             None => pixeles(&wic, &cuadro.cast()?, LADO)?,
@@ -359,6 +367,39 @@ fn png(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
     })
     .ok()
     .flatten()
+}
+
+/// JPEG progresivo con `zune-jpeg`. `None` si es de otro tipo o no puede: los demás los lee Windows igual de rápido.
+fn jpeg_progresivo(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let datos = std::fs::read(ruta).ok()?;
+    if !es_progresivo(&datos) {
+        return None;
+    }
+    // Un archivo trucado no debe llevarse el hilo que decodifica.
+    std::panic::catch_unwind(|| {
+        let opciones = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA).set_max_width(LADO as usize).set_max_height(LADO as usize);
+        let mut dec = JpegDecoder::new_with_options(ZCursor::new(datos.as_slice()), opciones);
+        let puntos = dec.decode().ok()?;
+        let (ancho, alto) = dec.dimensions()?;
+        (puntos.len() == ancho.checked_mul(alto)?.checked_mul(4)?).then_some((ancho as u32, alto as u32, puntos))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Recorre las cabeceras hasta la del cuadro: progresivo, de 8 bits y en color (ni CMYK ni gris).
+fn es_progresivo(datos: &[u8]) -> bool {
+    let mut i = 2;
+    while let Some(&[0xFF, marca, a, b]) = datos.get(i..i + 4) {
+        match marca {
+            0xFF => i += 1,
+            0xC2 => return datos.get(i + 4) == Some(&8) && datos.get(i + 9) == Some(&3),
+            // Otro tipo de cuadro, o ya empiezan los datos.
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF | 0xDA => return false,
+            _ => i += 2 + u16::from_be_bytes([a, b]) as usize,
+        }
+    }
+    false
 }
 
 /// RGBA a BGRA premultiplicado, repartido entre los núcleos.
@@ -905,6 +946,44 @@ mod tests {
                 let _ = std::fs::remove_file(ruta);
             }
         }
+    }
+
+    #[test]
+    fn el_jpeg_progresivo_da_lo_mismo_que_windows() {
+        use super::*;
+        use jpeg_encoder::{ColorType, Encoder};
+        // SAFETY: COM en el hilo de la prueba.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let carpeta = std::env::temp_dir().join(format!("rustyviewer-jpg-{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let ruta = carpeta.join("prueba.jpg");
+        let (ancho, alto) = (67u16, 45u16);
+        for (tipo, canales) in [(ColorType::Rgb, 3), (ColorType::Luma, 1)] {
+            let puntos: Vec<u8> = (0..ancho as usize * alto as usize * canales).map(|i| (i * 7 % 251) as u8).collect();
+            for progresivo in [true, false] {
+                let mut codificador = Encoder::new_file(&ruta, 90).unwrap();
+                codificador.set_progressive(progresivo);
+                codificador.encode(&puntos, ancho, alto, tipo).unwrap();
+                let rapido = jpeg_progresivo(&ruta);
+                assert_eq!(rapido.is_some(), progresivo && canales == 3, "{canales} canales");
+                let Some(rapido) = rapido else { continue };
+                let wic = fabrica().unwrap();
+                // SAFETY: objetos WIC locales.
+                let windows = unsafe {
+                    let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta.as_path()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
+                    pixeles(&wic, &dec.GetFrame(0).unwrap().cast().unwrap(), LADO).unwrap()
+                };
+                assert_eq!((rapido.0, rapido.1), (windows.0, windows.1));
+                let diferencia = rapido.2.iter().zip(&windows.2).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(diferencia <= Some(2), "{canales} canales: diferencia {diferencia:?}");
+            }
+        }
+        // Cortado justo tras la cabecera del cuadro y basura: que no reviente.
+        for roto in [&[0xFF, 0xD8, 0xFF, 0xC2, 0, 17, 8, 0, 9, 0, 9, 3][..], &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF], b"no soy un jpg"] {
+            std::fs::write(&ruta, roto).unwrap();
+            assert!(jpeg_progresivo(&ruta).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&carpeta);
     }
 
     #[test]
