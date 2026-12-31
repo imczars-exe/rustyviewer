@@ -1039,14 +1039,17 @@ mod tests {
             std::fs::write(&ruta, &datos).unwrap();
             let rapido = webp(&ruta).expect("libwebp no pudo");
             let wic = fabrica().unwrap();
+            assert_eq!((rapido.0, rapido.1), (ancho as u32, alto as u32));
+            // Windows Server (donde corre la publicación) no trae lector de WebP: ahí no hay con qué comparar.
             // SAFETY: objetos WIC locales.
-            let windows = unsafe {
-                let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta.as_path()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
-                pixeles(&wic, &dec.GetFrame(0).unwrap().cast().unwrap(), LADO).unwrap()
-            };
-            assert_eq!((rapido.0, rapido.1), (windows.0, windows.1));
-            let diferencia = rapido.2.iter().zip(&windows.2).map(|(a, b)| a.abs_diff(*b)).max();
-            assert!(diferencia <= Some(2), "sin pérdida {sin_perdida}: diferencia {diferencia:?}");
+            let dec = unsafe { wic.CreateDecoderFromFilename(&HSTRING::from(ruta.as_path()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand) };
+            if let Ok(dec) = dec {
+                // SAFETY: cuadro de un decodificador local.
+                let windows = unsafe { pixeles(&wic, &dec.GetFrame(0).unwrap().cast().unwrap(), LADO).unwrap() };
+                assert_eq!((rapido.0, rapido.1), (windows.0, windows.1));
+                let diferencia = rapido.2.iter().zip(&windows.2).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(diferencia <= Some(2), "sin pérdida {sin_perdida}: diferencia {diferencia:?}");
+            }
             // Cortado y basura: que devuelva None sin reventar.
             for roto in [&datos[..datos.len() / 2], b"RIFF no soy un webp"] {
                 std::fs::write(&ruta, roto).unwrap();
