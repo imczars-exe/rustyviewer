@@ -315,11 +315,13 @@ pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
         }
         let cuadro = principal(&dec)?;
         let giro = giro(&cuadro);
-        // Con PNG y JPEG progresivo Windows tarda bastante más; si el otro no puede, se usa el de Windows.
+        // Con PNG, JPEG progresivo y WebP Windows tarda bastante más; si el otro no puede, se usa el de Windows.
         let rapido = if formato == GUID_ContainerFormatPng {
             png(ruta)
         } else if formato == GUID_ContainerFormatJpeg {
             jpeg_progresivo(ruta)
+        } else if formato == GUID_ContainerFormatWebp {
+            webp(ruta)
         } else {
             None
         };
@@ -400,6 +402,32 @@ fn es_progresivo(datos: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// WebP quieto con `libwebp`, la librería de Google: unas tres veces más rápida que Windows.
+/// `None` si no puede (roto o animado).
+fn webp(ruta: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    use libwebp_sys::{VP8StatusCode, WEBP_CSP_MODE, WebPDecode, WebPDecoderConfig, WebPGetFeatures, WebPInitDecoderConfig};
+    let datos = std::fs::read(ruta).ok()?;
+    // SAFETY: `datos` vive durante las llamadas y el destino mide justo `stride * alto`.
+    unsafe {
+        let mut c: WebPDecoderConfig = std::mem::zeroed();
+        if !WebPInitDecoderConfig(&mut c) || WebPGetFeatures(datos.as_ptr(), datos.len(), &mut c.input) != VP8StatusCode::VP8_STATUS_OK {
+            return None;
+        }
+        let (ancho, alto) = (u32::try_from(c.input.width).ok()?, u32::try_from(c.input.height).ok()?);
+        if ancho == 0 || alto == 0 || ancho.max(alto) > LADO {
+            return None;
+        }
+        let mut puntos = vec![0u8; ancho as usize * alto as usize * 4];
+        c.options.use_threads = 1;
+        c.output.colorspace = WEBP_CSP_MODE::MODE_bgrA;
+        c.output.is_external_memory = 1;
+        c.output.u.RGBA.rgba = puntos.as_mut_ptr();
+        c.output.u.RGBA.stride = (ancho * 4) as i32;
+        c.output.u.RGBA.size = puntos.len();
+        (WebPDecode(datos.as_ptr(), datos.len(), &mut c) == VP8StatusCode::VP8_STATUS_OK).then_some((ancho, alto, puntos))
+    }
 }
 
 /// RGBA a BGRA premultiplicado, repartido entre los núcleos.
@@ -984,6 +1012,48 @@ mod tests {
             assert!(jpeg_progresivo(&ruta).is_none());
         }
         let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn el_webp_rapido_da_lo_mismo_que_windows() {
+        use super::*;
+        // SAFETY: COM en el hilo de la prueba.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let ruta = std::env::temp_dir().join(format!("rustyviewer-{}.webp", std::process::id()));
+        let (ancho, alto) = (67i32, 45i32);
+        // Con transparencia, para comprobar que sale premultiplicado igual.
+        let puntos: Vec<u8> = (0..(ancho * alto * 4) as usize).map(|i| (i * 7 % 251) as u8).collect();
+        for sin_perdida in [true, false] {
+            let mut salida = std::ptr::null_mut();
+            // SAFETY: `puntos` mide ancho * alto * 4; la salida se copia y se libera aquí.
+            let datos = unsafe {
+                let n = if sin_perdida {
+                    libwebp_sys::WebPEncodeLosslessRGBA(puntos.as_ptr(), ancho, alto, ancho * 4, &mut salida)
+                } else {
+                    libwebp_sys::WebPEncodeRGBA(puntos.as_ptr(), ancho, alto, ancho * 4, 80.0, &mut salida)
+                };
+                let copia = std::slice::from_raw_parts(salida, n).to_vec();
+                libwebp_sys::WebPFree(salida.cast());
+                copia
+            };
+            std::fs::write(&ruta, &datos).unwrap();
+            let rapido = webp(&ruta).expect("libwebp no pudo");
+            let wic = fabrica().unwrap();
+            // SAFETY: objetos WIC locales.
+            let windows = unsafe {
+                let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta.as_path()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
+                pixeles(&wic, &dec.GetFrame(0).unwrap().cast().unwrap(), LADO).unwrap()
+            };
+            assert_eq!((rapido.0, rapido.1), (windows.0, windows.1));
+            let diferencia = rapido.2.iter().zip(&windows.2).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(diferencia <= Some(2), "sin pérdida {sin_perdida}: diferencia {diferencia:?}");
+            // Cortado y basura: que devuelva None sin reventar.
+            for roto in [&datos[..datos.len() / 2], b"RIFF no soy un webp"] {
+                std::fs::write(&ruta, roto).unwrap();
+                assert!(webp(&ruta).is_none());
+            }
+        }
+        let _ = std::fs::remove_file(&ruta);
     }
 
     #[test]
