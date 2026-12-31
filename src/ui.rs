@@ -626,10 +626,11 @@ impl Lienzo<'_> {
         let t = self.app.textos();
         let m = self.app.area_media;
         let (medio, y) = ((m.left + m.right) / 2.0, (m.top + m.bottom) / 2.0);
-        let caja = rect(medio - self.px(190.0), y - self.px(48.0), medio + self.px(190.0), y + self.px(48.0));
+        let caja = rect(medio - self.px(190.0), y - self.px(58.0), medio + self.px(190.0), y + self.px(58.0));
         self.panel(caja, self.px(12.0));
         self.zona(caja, Zona::Nada);
         self.texto(t.pregunta, 13.0, rect(caja.left, caja.top + self.px(12.0), caja.right, caja.top + self.px(40.0)), a.texto, Alinear::Centro);
+        self.texto(t.nota, 11.0, rect(caja.left, caja.top + self.px(40.0), caja.right, caja.top + self.px(60.0)), a.tenue, Alinear::Centro);
         for (s, z, x, marco) in [(t.ahora_no, Zona::AhoraNo, -124.0, a.borde), (t.elegir, Zona::Elegir, 4.0, a.acento)] {
             let b = rect(medio + self.px(x), caja.bottom - self.px(44.0), medio + self.px(x + 120.0), caja.bottom - self.px(12.0));
             if self.zona(b, z) {
