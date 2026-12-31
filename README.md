@@ -21,7 +21,7 @@ Community project, not official.
 - Opens your Pictures folder when started without a file.
 - Follows rustyfiles' theme, colours, font and text size (`look.json`).
 - Speaks Spanish, English or Korean, following rustyfiles' language (or Windows' when there is none).
-- No external libraries: uses Windows' WIC, Direct2D and Media Foundation.
+- A single exe with no runtime to install: built-in decoders for JPEG XL, PNG, WebP and progressive JPEG; everything else uses Windows' WIC, Direct2D and Media Foundation.
 
 ## Build
 
