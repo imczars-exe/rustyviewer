@@ -620,12 +620,13 @@ impl Lienzo<'_> {
         }
     }
 
-    /// El aviso de la primera vez: abajo, sin bloquear la foto.
-    fn bienvenida(&mut self, ancho: f32, alto: f32) {
+    /// El aviso de la primera vez, centrado donde va la foto.
+    fn bienvenida(&mut self) {
         let a = self.app.aspecto.clone();
         let t = self.app.textos();
-        let (medio, y1) = (ancho / 2.0, alto - self.px(if matches!(self.app.contenido, Contenido::Video(_)) { 92.0 } else { 48.0 }));
-        let caja = rect(medio - self.px(190.0), y1 - self.px(96.0), medio + self.px(190.0), y1);
+        let m = self.app.area_media;
+        let (medio, y) = ((m.left + m.right) / 2.0, (m.top + m.bottom) / 2.0);
+        let caja = rect(medio - self.px(190.0), y - self.px(48.0), medio + self.px(190.0), y + self.px(48.0));
         self.panel(caja, self.px(12.0));
         self.zona(caja, Zona::Nada);
         self.texto(t.pregunta, 13.0, rect(caja.left, caja.top + self.px(12.0), caja.right, caja.top + self.px(40.0)), a.texto, Alinear::Centro);
@@ -730,9 +731,10 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     let tenue = l.app.aspecto.tenue;
     let centro = |l: &mut Lienzo, s: &str, r: D2D_RECT_F| l.texto(s, 18.0, r, tenue, Alinear::Centro);
     let vacio = matches!(l.app.contenido, Contenido::Nada) && l.app.explorando.is_none();
+    let avisando = l.app.bienvenida && !l.app.completa;
     let mensaje = match &l.app.contenido {
         Contenido::Error(nombre) => Some(format!("{} {nombre}", l.app.textos().no_abre)),
-        Contenido::Nada => Some(l.app.textos().arrastra.to_string()),
+        Contenido::Nada if !avisando => Some(l.app.textos().arrastra.to_string()),
         _ => None,
     };
     if l.app.completa {
@@ -796,7 +798,7 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
         l.menu_proporciones();
     }
     if l.app.bienvenida && !l.app.completa && !l.app.recortando {
-        l.bienvenida(ancho, alto);
+        l.bienvenida();
     }
     l.menu_contextual(ancho, alto);
     l.g.terminar();
