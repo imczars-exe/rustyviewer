@@ -107,6 +107,7 @@ pub struct App {
 /// Lo que hay que pedir a Windows fuera del préstamo del estado (envía mensajes al momento).
 enum Accion {
     Minimizar,
+    Predeterminado,
     Maximizar,
     Cerrar,
     Completa,
@@ -338,8 +339,7 @@ impl App {
 
     fn saltar(&mut self, gfx: &mut gfx::Gfx, paso: isize) {
         let Some(i) = self.posicion() else { return };
-        let j = i as isize + paso;
-        if let Some(p) = usize::try_from(j).ok().and_then(|j| self.archivos.get(j)) {
+        if let Some(p) = files::vecino(i, paso, self.archivos.len()).and_then(|j| self.archivos.get(j)) {
             self.abrir(gfx, p.clone());
         }
     }
@@ -460,6 +460,7 @@ impl App {
                     Opcion::Ubicacion => Some(Accion::Ubicacion),
                     Opcion::Fondo => Some(Accion::Fondo),
                     Opcion::Eliminar => Some(Accion::Eliminar),
+                    Opcion::Predeterminado => Some(Accion::Predeterminado),
                     Opcion::Girar => {
                         self.girar();
                         None
@@ -630,6 +631,11 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
                     avisar(acciones::fondo_de_pantalla(&ruta), t.fallo);
                 }
             }
+            Accion::Predeterminado => {
+                if let Some((_, t)) = archivo() {
+                    avisar(acciones::predeterminado(h), t.fallo);
+                }
+            }
             Accion::Minimizar => _ = ShowWindow(h, SW_MINIMIZE),
             Accion::Maximizar => _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
@@ -794,6 +800,9 @@ unsafe fn pantalla_completa(h: HWND) {
     }) else {
         return;
     };
+    if let Some(marca) = files::marca_completa() {
+        files::recordar_completa(&marca, entrar);
+    }
     // SAFETY: cambia estilo y posición de la propia ventana, sin el estado prestado.
     unsafe {
         let estilo = GetWindowLongPtrW(h, GWL_STYLE) as u32;
@@ -1014,8 +1023,14 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_TIMER => {
                 con_estado(|e| {
-                    if e.app.mirar_aspecto() || (e.app.completa && !e.app.controles_visibles()) {
+                    let quieto = e.app.completa && !e.app.controles_visibles();
+                    if e.app.mirar_aspecto() || quieto {
                         repintar(h);
+                    }
+                    // Con el ratón quieto no llega WM_SETCURSOR: el cursor se oculta desde aquí.
+                    let mut p = POINT::default();
+                    if quieto && e.app.menu.is_none() && GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == h {
+                        SetCursor(None);
                     }
                 });
                 return LRESULT(0);
@@ -1226,6 +1241,10 @@ fn main() -> Result<()> {
         // Recalcula el marco sin barra de título antes de mostrar.
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         let _ = ShowWindow(h, SW_SHOWDEFAULT);
+        // Se abre como se dejó; sin archivo no, que en completa no habría ni botones a la vista.
+        if con_estado(|e| e.app.archivo.is_some()) == Some(true) && files::marca_completa().is_some_and(|m| m.exists()) {
+            pantalla_completa(h);
+        }
         SetTimer(Some(h), RELOJ, 500, None);
         bucle(h);
     }

@@ -1,6 +1,10 @@
 //! Órdenes del menú de clic derecho que se piden a Windows.
 //! Todas se llaman sin el estado prestado: sus ventanas atienden mensajes.
 
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{Error, w};
 use crate::{files, media};
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
@@ -149,6 +153,64 @@ pub fn fondo_de_pantalla(ruta: &Path) -> Result<()> {
 }
 
 /// Dónde dibujar un menú de `ancho` × `alto` abierto en `p` sin salirse de la ventana.
+/// Lo que hay que apuntar en HKCU para que Windows ofrezca el visor: lo mismo que `registrar.ps1`.
+fn registro(exe: &str) -> Vec<(String, String, String)> {
+    const ID: &str = "rustyviewer.media";
+    let clases = r"Software\Classes";
+    let app = format!(r"{clases}\Applications\rustyviewer.exe");
+    let capacidades = r"Software\rustyviewer\Capabilities";
+    let orden = format!("\"{exe}\" \"%1\"");
+    let mut v = Vec::new();
+    let mut poner = |clave: String, nombre: &str, valor: &str| v.push((clave, nombre.to_string(), valor.to_string()));
+    poner(format!(r"{clases}\{ID}"), "", "Photo or video (rustyviewer)");
+    poner(format!(r"{clases}\{ID}\shell\open\command"), "", &orden);
+    poner(app.clone(), "FriendlyAppName", "rustyviewer");
+    poner(format!(r"{app}\shell\open\command"), "", &orden);
+    poner(capacidades.into(), "ApplicationName", "rustyviewer");
+    poner(capacidades.into(), "ApplicationDescription", "Photo and video viewer");
+    for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+        let e = format!(".{e}");
+        poner(format!(r"{clases}\{e}\OpenWithProgids"), ID, "");
+        poner(format!(r"{app}\SupportedTypes"), &e, "");
+        poner(format!(r"{capacidades}\FileAssociations"), &e, ID);
+    }
+    poner(r"Software\RegisteredApplications".into(), "rustyviewer", capacidades);
+    v
+}
+
+/// Registra el visor y abre la página de Windows donde se elige: un programa no puede ponerse solo.
+pub fn predeterminado(h: HWND) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|_| Error::empty())?;
+    for (clave, nombre, valor) in registro(&exe.to_string_lossy()) {
+        let datos: Vec<u16> = valor.encode_utf16().chain([0]).collect();
+        // SAFETY: cadenas propias, vivas durante la llamada; el tamaño va en bytes.
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(clave), &HSTRING::from(nombre), REG_SZ.0, Some(datos.as_ptr().cast()), (datos.len() * 2) as u32).ok()?;
+        }
+    }
+    // SAFETY: aviso al Explorador y apertura de Configuración.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        let abierto = ShellExecuteW(Some(h), w!("open"), w!("ms-settings:defaultapps?registeredAppUser=rustyviewer"), None, None, SW_SHOWNORMAL);
+        if abierto.0 as isize <= 32 {
+            return Err(Error::empty());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn el_registro_cubre_todos_los_formatos() {
+        let v = super::registro(r"C:\x y\v.exe");
+        assert!(v.iter().any(|(c, _, d)| c.ends_with(r"shell\open\command") && d == r#""C:\x y\v.exe" "%1""#));
+        for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+            assert!(v.iter().any(|(c, n, _)| c.ends_with("FileAssociations") && *n == format!(".{e}")));
+        }
+    }
+}
+
 pub fn colocar(p: POINT, ancho: f32, alto: f32, ventana: (f32, f32)) -> (f32, f32) {
     let f = |p: f32, lado: f32, total: f32| if p + lado > total { (p - lado).max(0.0) } else { p };
     (f(p.x as f32, ancho, ventana.0), f(p.y as f32, alto, ventana.1))

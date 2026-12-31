@@ -35,6 +35,26 @@ pub fn archivo_de(mut args: impl Iterator<Item = OsString>) -> Option<OsString> 
     None
 }
 
+/// El archivo de al lado, dando la vuelta en los extremos. `None` si no hay otro.
+pub fn vecino(i: usize, paso: isize, total: usize) -> Option<usize> {
+    let j = (i as isize + paso).rem_euclid(total.max(1) as isize) as usize;
+    (total > 1 && j != i).then_some(j)
+}
+
+/// Existe si la última vez se dejó en pantalla completa.
+pub fn marca_completa() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rustyviewer").join("fullscreen"))
+}
+
+// Si no se puede escribir, solo se pierde el recuerdo.
+pub fn recordar_completa(marca: &Path, completa: bool) {
+    if !completa {
+        let _ = std::fs::remove_file(marca);
+    } else if let Some(dir) = marca.parent() {
+        let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(marca, []));
+    }
+}
+
 /// Orden del Explorador: "foto2" antes que "foto10".
 fn ordenar(v: &mut [PathBuf]) {
     v.sort_by(|a, b| {
@@ -133,6 +153,7 @@ pub struct Textos {
     pub recortar: &'static str,
     pub fondo: &'static str,
     pub borrar: &'static str,
+    pub predeterminado: &'static str,
     pub fallo: &'static str,
 }
 
@@ -164,6 +185,7 @@ pub const INGLES: Textos = Textos {
     recortar: "Crop",
     fondo: "Set as wallpaper",
     borrar: "Delete",
+    predeterminado: "Set as default viewer",
     fallo: "Windows could not do that.",
 };
 
@@ -195,6 +217,7 @@ pub const ESPANOL: Textos = Textos {
     recortar: "Recortar",
     fondo: "Fondo de pantalla",
     borrar: "Eliminar",
+    predeterminado: "Visor predeterminado",
     fallo: "Windows no pudo hacerlo.",
 };
 
@@ -226,6 +249,7 @@ pub const COREANO: Textos = Textos {
     recortar: "자르기",
     fondo: "배경 화면으로 설정",
     borrar: "삭제",
+    predeterminado: "기본 뷰어로 설정",
     fallo: "Windows에서 작업을 수행할 수 없습니다.",
 };
 
@@ -467,6 +491,24 @@ impl Aspecto {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn las_flechas_dan_la_vuelta() {
+        use super::vecino;
+        assert_eq!((vecino(0, -1, 3), vecino(2, 1, 3), vecino(1, 1, 3)), (Some(2), Some(0), Some(2)));
+        assert_eq!((vecino(0, 1, 1), vecino(0, 1, 0)), (None, None));
+    }
+
+    #[test]
+    fn recuerda_la_pantalla_completa() {
+        let dir = std::env::temp_dir().join(format!("rustyviewer-marca-{}", std::process::id()));
+        let marca = dir.join("fullscreen");
+        super::recordar_completa(&marca, true);
+        assert!(marca.exists());
+        super::recordar_completa(&marca, false);
+        assert!(!marca.exists());
+        let _ = std::fs::remove_dir(dir);
+    }
+
 
     #[test]
     fn el_dib_va_de_abajo_arriba_y_sobre_blanco() {

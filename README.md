@@ -13,6 +13,8 @@ Community project, not official.
 - Esc closes the app, or only the open file when the folder list is showing; in crop mode or fullscreen it leaves that first.
 - Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
+- Arrows wrap around at both ends of the folder.
+- Remembers full screen; the right-click menu can register it as your default viewer.
 - Opens your Pictures folder when started without a file.
 - Follows rustyfiles' theme, colours, font and text size (`look.json`).
 - Speaks Spanish, English or Korean, following rustyfiles' language (or Windows' when there is none).

@@ -34,6 +34,7 @@ const COMPARTIR: char = '\u{E72D}';
 const COPIAR: char = '\u{E8C8}';
 const RUTA: char = '\u{E71B}';
 const ABRIR_CON: char = '\u{E7AC}';
+const AJUSTES: char = '\u{E713}';
 const ELIMINAR: char = '\u{E74D}';
 
 /// Órdenes del menú de clic derecho.
@@ -48,6 +49,7 @@ pub enum Opcion {
     Recortar,
     Fondo,
     Eliminar,
+    Predeterminado,
 }
 
 #[derive(Clone)]
@@ -285,19 +287,18 @@ impl Lienzo<'_> {
         }
     }
 
-    /// Anterior y siguiente, a los lados de la foto; en los extremos no sale la que sobra.
+    /// Anterior y siguiente, a los lados de la foto.
     fn flechas(&mut self, area: D2D_RECT_F) {
-        let Some(i) = self.app.posicion().filter(|_| self.app.explorando.is_none()) else { return };
+        if self.app.posicion().is_none() || self.app.explorando.is_some() || self.app.archivos.len() < 2 {
+            return;
+        }
         let a = self.app.aspecto.clone();
         let (y, k, sep) = ((area.top + area.bottom) / 2.0, self.px(20.0), self.px(30.0));
         let lados = [
-            (i > 0, area.left + sep, ANTERIOR, Zona::Anterior),
-            (i + 1 < self.app.archivos.len(), area.right - sep, SIGUIENTE, Zona::Siguiente),
+            (area.left + sep, ANTERIOR, Zona::Anterior),
+            (area.right - sep, SIGUIENTE, Zona::Siguiente),
         ];
-        for (hay, x, ch, z) in lados {
-            if !hay {
-                continue;
-            }
+        for (x, ch, z) in lados {
             let r = rect(x - k, y - k, x + k, y + k);
             self.panel(r, k);
             if self.zona(r, z) {
@@ -622,6 +623,7 @@ impl Lienzo<'_> {
             filas.push(Some((FOTO, t.fondo, Opcion::Fondo)));
         }
         filas.extend([None, Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
+        filas.extend([None, Some((AJUSTES, t.predeterminado, Opcion::Predeterminado))]);
         let (fila, raya, m) = (self.px(32.0), self.px(9.0), self.px(6.0));
         let h: f32 = filas.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>() + m * 2.0;
         let w = self.px(230.0);
