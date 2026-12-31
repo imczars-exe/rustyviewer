@@ -35,7 +35,6 @@ use windows::core::*;
 
 const ZOOM: f32 = 1.05; // tamaño de toda la interfaz
 const RELOJ: usize = 1;
-const GIF: usize = 2;
 
 pub enum Contenido {
     Nada,
@@ -256,10 +255,6 @@ impl App {
     fn abrir(&mut self, gfx: &mut gfx::Gfx, ruta: PathBuf) {
         // Soltar primero el video anterior: deja de sonar aunque el nuevo tarde o falle.
         self.contenido = Contenido::Nada;
-        // SAFETY: cancela la animación del GIF anterior (si la había).
-        unsafe {
-            let _ = KillTimer(Some(self.ventana), GIF);
-        }
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
         (self.recortando, self.seleccion, self.menu_proporcion, self.menu) = (false, None, false, None);
         let datos = std::fs::metadata(&ruta).ok();
@@ -280,10 +275,7 @@ impl App {
             && f.animada()
         {
             self.toca = Instant::now() + Duration::from_millis(f.cuadros[0].1.into());
-            // SAFETY: temporizador de la propia ventana.
-            unsafe {
-                SetTimer(Some(self.ventana), GIF, f.cuadros[0].1, None);
-            }
+            despertar(self.ventana, self.toca, self.serie);
         }
         let cambia_carpeta = self.explorando.is_some() || self.archivo.as_ref().and_then(|a| a.parent()) != ruta.parent();
         let titulo = format!("rustyviewer - {}", files::nombre(&ruta));
@@ -324,10 +316,9 @@ impl App {
 
     /// Ya no hay archivo abierto: se queda en la carpeta de `ruta`, el último.
     fn sin_archivo(&mut self, ruta: &Path) {
-        // SAFETY: cancela la animación del último archivo y quita su nombre del título.
+        // SAFETY: quita el nombre del último archivo del título.
         unsafe {
             let _ = SetWindowTextW(self.ventana, w!("rustyviewer"));
-            let _ = KillTimer(Some(self.ventana), GIF);
         }
         if self.explorando.is_none() {
             self.explorando = ruta.parent().map(Path::to_path_buf);
@@ -580,6 +571,22 @@ fn repintar_interfaz(h: HWND, app: &App) {
     }
 }
 
+const WM_ANIMACION: u32 = 0x8003;
+
+/// Avisa a la ventana cuando toca el siguiente cuadro. No se usa `SetTimer`: va a saltos de 15,6 ms
+/// y Windows lo atiende el último, así que las animaciones daban tirones.
+fn despertar(h: HWND, toca: Instant, serie: isize) {
+    let h = h.0 as isize;
+    std::thread::spawn(move || {
+        // `sleep` de Rust usa el temporizador de alta resolución de Windows.
+        std::thread::sleep(toca.saturating_duration_since(Instant::now()));
+        // SAFETY: si la ventana ya no existe, solo falla.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_ANIMACION, WPARAM(serie as usize), LPARAM(0));
+        }
+    });
+}
+
 fn repintar(h: HWND) {
     // SAFETY: marca la ventana para volver a dibujarla.
     unsafe {
@@ -709,20 +716,12 @@ unsafe fn preguntar_destino(h: HWND, propuesto: &Path) -> Option<PathBuf> {
     Some(con_png.into())
 }
 
-/// Manda el archivo abierto a la Papelera, preguntando antes. Los avisos de Windows atienden
-/// mensajes, así que aquí no se puede tener el estado prestado mientras se muestran.
+/// Manda el archivo abierto a la Papelera. Los avisos de Windows atienden mensajes,
+/// así que aquí no se puede tener el estado prestado mientras se muestran.
 unsafe fn eliminar(h: HWND) {
-    let Some((ruta, pregunta)) = con_estado(|e| {
-        Some((e.app.archivo.clone().filter(|p| p.is_file())?, e.app.textos().eliminar))
-    })
-    .flatten() else {
+    let Some(ruta) = con_estado(|e| e.app.archivo.clone().filter(|p| p.is_file())).flatten() else {
         return;
     };
-    let mensaje = HSTRING::from(format!("{pregunta}\n\n{}", files::nombre(&ruta)));
-    // SAFETY: cuadro de diálogo de la propia ventana.
-    if unsafe { MessageBoxW(Some(h), &mensaje, w!("rustyviewer"), MB_YESNO | MB_ICONWARNING) } != IDYES {
-        return;
-    }
     // Un video abierto tiene el archivo cogido: se suelta antes de moverlo.
     con_estado(|e| (e.app.contenido, e.app.recortando) = (Contenido::Nada, false));
     let desde: Vec<u16> = ruta.as_os_str().encode_wide().chain([0, 0]).collect();
@@ -991,6 +990,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 repintar(h);
                 return LRESULT(0);
             }
+            // Sin preguntar al eliminar, dejar Supr pulsada no debe llevarse la carpeta entera.
+            WM_KEYDOWN if w.0 == VK_DELETE.0 as usize && l.0 & (1 << 30) != 0 => return LRESULT(0),
             WM_KEYDOWN => {
                 let accion = con_estado(|e| e.app.tecla(&mut e.gfx, VIRTUAL_KEY(w.0 as u16))).flatten();
                 repintar(h);
@@ -1013,21 +1014,24 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_TIMER => {
                 con_estado(|e| {
-                    if w.0 == GIF {
-                        if let Contenido::Foto(f) = &mut e.app.contenido {
-                            let Some(ms) = f.avanzar(&e.gfx, &mut e.app.cuadro) else {
-                                let _ = KillTimer(Some(h), GIF);
-                                return;
-                            };
-                            // Descuenta lo que tardan el temporizador y la decodificación.
-                            let ahora = Instant::now();
-                            e.app.toca = (e.app.toca + Duration::from_millis(ms.into())).max(ahora);
-                            SetTimer(Some(h), GIF, (e.app.toca - ahora).as_millis() as u32, None);
-                            repintar(h);
-                        }
-                    } else if e.app.mirar_aspecto() || (e.app.completa && !e.app.controles_visibles()) {
+                    if e.app.mirar_aspecto() || (e.app.completa && !e.app.controles_visibles()) {
                         repintar(h);
                     }
+                });
+                return LRESULT(0);
+            }
+            WM_ANIMACION => {
+                con_estado(|e| {
+                    // El aviso de una animación que ya se cerró se ignora.
+                    if w.0 as isize != e.app.serie {
+                        return;
+                    }
+                    let Contenido::Foto(f) = &mut e.app.contenido else { return };
+                    let Some(ms) = f.avanzar(&e.gfx, &mut e.app.cuadro) else { return };
+                    // Descuenta lo que tardan el aviso y la decodificación.
+                    e.app.toca = (e.app.toca + Duration::from_millis(ms.into())).max(Instant::now());
+                    despertar(h, e.app.toca, e.app.serie);
+                    repintar(h);
                 });
                 return LRESULT(0);
             }
