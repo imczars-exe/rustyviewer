@@ -41,14 +41,15 @@ pub fn vecino(i: usize, paso: isize, total: usize) -> Option<usize> {
     (total > 1 && j != i).then_some(j)
 }
 
-/// Existe si la última vez se dejó en pantalla completa.
-pub fn marca_completa() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rustyviewer").join("fullscreen"))
+/// Los recuerdos del visor son archivos vacíos: `fullscreen` (se dejó en pantalla completa) y
+/// `welcomed` (ya se contestó el aviso de la primera vez).
+pub fn marca(nombre: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rustyviewer").join(nombre))
 }
 
 // Si no se puede escribir, solo se pierde el recuerdo.
-pub fn recordar_completa(marca: &Path, completa: bool) {
-    if !completa {
+pub fn recordar(marca: &Path, si: bool) {
+    if !si {
         let _ = std::fs::remove_file(marca);
     } else if let Some(dir) = marca.parent() {
         let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(marca, []));
@@ -154,6 +155,9 @@ pub struct Textos {
     pub fondo: &'static str,
     pub borrar: &'static str,
     pub predeterminado: &'static str,
+    pub pregunta: &'static str,
+    pub elegir: &'static str,
+    pub ahora_no: &'static str,
     pub fallo: &'static str,
 }
 
@@ -186,6 +190,9 @@ pub const INGLES: Textos = Textos {
     fondo: "Set as wallpaper",
     borrar: "Delete",
     predeterminado: "Set as default viewer",
+    pregunta: "Use rustyviewer for your photos and videos?",
+    elegir: "Choose",
+    ahora_no: "Not now",
     fallo: "Windows could not do that.",
 };
 
@@ -218,6 +225,9 @@ pub const ESPANOL: Textos = Textos {
     fondo: "Fondo de pantalla",
     borrar: "Eliminar",
     predeterminado: "Visor predeterminado",
+    pregunta: "¿Usar rustyviewer para tus fotos y videos?",
+    elegir: "Elegir",
+    ahora_no: "Ahora no",
     fallo: "Windows no pudo hacerlo.",
 };
 
@@ -250,6 +260,9 @@ pub const COREANO: Textos = Textos {
     fondo: "배경 화면으로 설정",
     borrar: "삭제",
     predeterminado: "기본 뷰어로 설정",
+    pregunta: "사진과 동영상을 rustyviewer로 여시겠습니까?",
+    elegir: "선택",
+    ahora_no: "나중에",
     fallo: "Windows에서 작업을 수행할 수 없습니다.",
 };
 
@@ -499,12 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn recuerda_la_pantalla_completa() {
+    fn guarda_y_borra_una_marca() {
         let dir = std::env::temp_dir().join(format!("rustyviewer-marca-{}", std::process::id()));
         let marca = dir.join("fullscreen");
-        super::recordar_completa(&marca, true);
+        super::recordar(&marca, true);
         assert!(marca.exists());
-        super::recordar_completa(&marca, false);
+        super::recordar(&marca, false);
         assert!(!marca.exists());
         let _ = std::fs::remove_dir(dir);
     }

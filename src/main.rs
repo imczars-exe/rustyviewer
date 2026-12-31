@@ -72,6 +72,8 @@ pub struct App {
     /// Fecha de modificación del archivo abierto, ya en el formato de Windows.
     pub fecha: String,
     pub completa: bool,
+    /// El aviso de la primera vez sigue sin contestar.
+    pub bienvenida: bool,
     pub maximizada: bool,
     pub zoom: f32,
     pub giro: f32,
@@ -195,6 +197,13 @@ impl App {
     }
 
     /// Abre el menú de clic derecho si ahí está la foto o el video.
+    fn contestar_bienvenida(&mut self) {
+        self.bienvenida = false;
+        if let Some(marca) = files::marca("welcomed") {
+            files::recordar(&marca, true);
+        }
+    }
+
     fn abrir_menu(&mut self, x: i32, y: i32) {
         let m = self.area_media;
         let (fx, fy) = (x as f32, y as f32);
@@ -472,6 +481,8 @@ impl App {
                 };
             }
             Zona::Nada => {}
+            Zona::AhoraNo => self.contestar_bienvenida(),
+            Zona::Elegir => return Some(Accion::Predeterminado),
         }
         None
     }
@@ -632,7 +643,12 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
                 }
             }
             Accion::Predeterminado => {
-                if let Some((_, t)) = archivo() {
+                let textos = con_estado(|e| {
+                    e.app.contestar_bienvenida();
+                    e.app.textos()
+                });
+                repintar(h);
+                if let Some(t) = textos {
                     avisar(acciones::predeterminado(h), t.fallo);
                 }
             }
@@ -800,8 +816,8 @@ unsafe fn pantalla_completa(h: HWND) {
     }) else {
         return;
     };
-    if let Some(marca) = files::marca_completa() {
-        files::recordar_completa(&marca, entrar);
+    if let Some(marca) = files::marca("fullscreen") {
+        files::recordar(&marca, entrar);
     }
     // SAFETY: cambia estilo y posición de la propia ventana, sin el estado prestado.
     unsafe {
@@ -1196,6 +1212,7 @@ fn main() -> Result<()> {
             vista: Default::default(),
             fecha: String::new(),
             completa: false,
+            bienvenida: files::marca("welcomed").is_some_and(|m| !m.exists()),
             maximizada: false,
             zoom: 0.0,
             giro: 0.0,
@@ -1242,7 +1259,7 @@ fn main() -> Result<()> {
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         let _ = ShowWindow(h, SW_SHOWDEFAULT);
         // Se abre como se dejó; sin archivo no, que en completa no habría ni botones a la vista.
-        if con_estado(|e| e.app.archivo.is_some()) == Some(true) && files::marca_completa().is_some_and(|m| m.exists()) {
+        if con_estado(|e| e.app.archivo.is_some()) == Some(true) && files::marca("fullscreen").is_some_and(|m| m.exists()) {
             pantalla_completa(h);
         }
         SetTimer(Some(h), RELOJ, 500, None);

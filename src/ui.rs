@@ -78,6 +78,8 @@ pub enum Zona {
     Proporciones,
     Proporcion(usize),
     Menu(Opcion),
+    Elegir,
+    AhoraNo,
     Pausa,
     Silencio,
     Volumen,
@@ -134,12 +136,18 @@ impl Lienzo<'_> {
         self.g.contorno(r, radio, self.app.aspecto.borde, 1.0);
     }
 
-    fn herramientas(&self) -> Vec<(char, Zona)> {
-        let mut v = vec![(ALEJAR, Zona::Alejar), (ACERCAR, Zona::Acercar), (AJUSTAR, Zona::Ajustar), (GIRAR, Zona::Girar)];
+    /// Lo que cambia cómo se ve (barra de abajo).
+    fn de_vista(&self) -> Vec<(char, Zona)> {
+        let completa = if self.app.completa { VENTANA } else { COMPLETA };
+        vec![(ALEJAR, Zona::Alejar), (ACERCAR, Zona::Acercar), (AJUSTAR, Zona::Ajustar), (completa, Zona::Completa)]
+    }
+
+    /// Lo que actúa sobre el archivo (barra de arriba).
+    fn de_archivo(&self) -> Vec<(char, Zona)> {
+        let mut v = vec![(GIRAR, Zona::Girar)];
         if self.app.puede_recortar() {
             v.push((RECORTAR, Zona::Recortar));
         }
-        v.push((if self.app.completa { VENTANA } else { COMPLETA }, Zona::Completa));
         v
     }
 
@@ -336,7 +344,7 @@ impl Lienzo<'_> {
         self.g.caja(rect(raya, self.px(14.0), raya + 1.0, alto - self.px(14.0)), 0.0, self.app.aspecto.borde);
         self.boton(derecha, y, INFO, Zona::Info, if self.app.info { acento } else { texto });
         derecha -= self.px(36.0);
-        for (ch, z) in self.herramientas().into_iter().rev() {
+        for (ch, z) in self.de_archivo().into_iter().rev() {
             self.boton(derecha, y, ch, z, texto);
             derecha -= self.px(36.0);
         }
@@ -472,6 +480,16 @@ impl Lienzo<'_> {
         if total > 0 {
             self.texto(&format!("{n} {} {total}", self.app.textos().de), 12.0, r, tenue, Alinear::Izquierda);
         }
+        if self.app.archivo.is_none() {
+            return;
+        }
+        let (mut x, y) = (ancho - self.px(28.0), (y0 + y1) / 2.0);
+        let texto = self.app.aspecto.texto;
+        for (ch, z) in self.de_vista().into_iter().rev() {
+            self.boton(x, y, ch, z, texto);
+            x -= self.px(36.0);
+        }
+        let r = rect(r.left, y0, x, y1);
         let Some(a) = &self.app.archivo else { return };
         let mut partes = vec![extension(a).to_uppercase()];
         let (w, h) = self.app.medidas();
@@ -581,7 +599,8 @@ impl Lienzo<'_> {
     /// En pantalla completa: una sola barra flotante.
     fn flotante(&mut self, ancho: f32, alto: f32) {
         let mut botones = vec![(ANTERIOR, Zona::Anterior), (SIGUIENTE, Zona::Siguiente)];
-        botones.extend(self.herramientas());
+        botones.extend(self.de_vista());
+        botones.extend(self.de_archivo());
         let (paso, medio, y) = (self.px(40.0), ancho / 2.0, alto - self.px(36.0));
         let mitad = botones.len() as f32 * paso / 2.0 + self.px(6.0);
         let caja = rect(medio - mitad, y - self.px(24.0), medio + mitad, y + self.px(24.0));
@@ -598,6 +617,25 @@ impl Lienzo<'_> {
             self.panel(caja, self.px(10.0));
             self.zona(caja, Zona::Nada);
             self.reproduccion(caja.left, caja.right, vy);
+        }
+    }
+
+    /// El aviso de la primera vez: abajo, sin bloquear la foto.
+    fn bienvenida(&mut self, ancho: f32, alto: f32) {
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let (medio, y1) = (ancho / 2.0, alto - self.px(if matches!(self.app.contenido, Contenido::Video(_)) { 92.0 } else { 48.0 }));
+        let caja = rect(medio - self.px(190.0), y1 - self.px(96.0), medio + self.px(190.0), y1);
+        self.panel(caja, self.px(12.0));
+        self.zona(caja, Zona::Nada);
+        self.texto(t.pregunta, 13.0, rect(caja.left, caja.top + self.px(12.0), caja.right, caja.top + self.px(40.0)), a.texto, Alinear::Centro);
+        for (s, z, x, marco) in [(t.ahora_no, Zona::AhoraNo, -124.0, a.borde), (t.elegir, Zona::Elegir, 4.0, a.acento)] {
+            let b = rect(medio + self.px(x), caja.bottom - self.px(44.0), medio + self.px(x + 120.0), caja.bottom - self.px(12.0));
+            if self.zona(b, z) {
+                self.g.caja(b, self.px(8.0), a.elegido);
+            }
+            self.g.contorno(b, self.px(8.0), marco, 1.0);
+            self.texto(s, 13.0, b, a.texto, Alinear::Centro);
         }
     }
 
@@ -714,7 +752,7 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
             l.flotante(ancho, alto);
         }
     } else {
-        let (cabeza, pie) = (l.px(52.0), l.px(28.0));
+        let (cabeza, pie) = (l.px(52.0), l.px(36.0));
         l.app.cabeza = cabeza;
         let video = matches!(l.app.contenido, Contenido::Video(_));
         let lado = if l.app.paneles && !vacio && ancho >= l.px(600.0) { l.px(264.0) } else { 0.0 };
@@ -756,6 +794,9 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     }
     if l.app.recortando && l.app.menu_proporcion {
         l.menu_proporciones();
+    }
+    if l.app.bienvenida && !l.app.completa && !l.app.recortando {
+        l.bienvenida(ancho, alto);
     }
     l.menu_contextual(ancho, alto);
     l.g.terminar();
