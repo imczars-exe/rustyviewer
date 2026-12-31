@@ -308,18 +308,28 @@ impl App {
         self.releer_de(ruta.parent());
         match i.and_then(|i| self.archivos.get(i.min(self.archivos.len().saturating_sub(1)))) {
             Some(p) if self.explorando.is_none() => self.abrir(gfx, p.clone()),
-            _ => {
-                // SAFETY: cancela la animación del GIF borrado y quita su nombre del título.
-                unsafe {
-                    let _ = SetWindowTextW(self.ventana, w!("rustyviewer"));
-                    let _ = KillTimer(Some(self.ventana), GIF);
-                }
-                if self.explorando.is_none() {
-                    self.explorando = ruta.parent().map(Path::to_path_buf);
-                }
-                self.releer();
-            }
+            _ => self.sin_archivo(&ruta),
         }
+    }
+
+    /// Cierra el archivo abierto y deja la lista de su carpeta.
+    fn cerrar_archivo(&mut self) {
+        let Some(ruta) = self.archivo.take() else { return };
+        self.contenido = Contenido::Nada;
+        self.sin_archivo(&ruta);
+    }
+
+    /// Ya no hay archivo abierto: se queda en la carpeta de `ruta`, el último.
+    fn sin_archivo(&mut self, ruta: &Path) {
+        // SAFETY: cancela la animación del último archivo y quita su nombre del título.
+        unsafe {
+            let _ = SetWindowTextW(self.ventana, w!("rustyviewer"));
+            let _ = KillTimer(Some(self.ventana), GIF);
+        }
+        if self.explorando.is_none() {
+            self.explorando = ruta.parent().map(Path::to_path_buf);
+        }
+        self.releer();
     }
 
     fn releer_de(&mut self, dir: Option<&Path>) {
@@ -522,6 +532,9 @@ impl App {
             VK_I => self.info = !self.info,
             VK_DELETE => return Some(Accion::Eliminar),
             VK_ESCAPE if self.completa => return Some(Accion::Completa),
+            // Con la lista a la vista solo se cierra el archivo; abierto suelto, el programa.
+            VK_ESCAPE if self.paneles => self.cerrar_archivo(),
+            VK_ESCAPE => return Some(Accion::Cerrar),
             VK_Q => return Some(Accion::Cerrar),
             _ => {}
         }
