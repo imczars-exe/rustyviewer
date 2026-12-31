@@ -9,6 +9,7 @@ Community project, not official.
 
 - Formats: JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM.
 - Folder list with thumbnails, clickable path and back/forward like File Explorer.
+- Esc closes the app, or only the open file when the folder list is showing; in crop mode or fullscreen it leaves that first.
 - Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
 - Opens your Pictures folder when started without a file.
