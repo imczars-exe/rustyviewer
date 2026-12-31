@@ -3,8 +3,8 @@
 1 ICON "icono.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,3,4,0
-PRODUCTVERSION 0,3,4,0
+FILEVERSION 0,3,5,0
+PRODUCTVERSION 0,3,5,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -14,12 +14,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "imczars-exe"
       VALUE "FileDescription", "rustyviewer photo and video viewer"
-      VALUE "FileVersion", "0.3.4"
+      VALUE "FileVersion", "0.3.5"
       VALUE "InternalName", "rustyviewer"
       VALUE "LegalCopyright", "Copyright (c) 2026 rustyviewer contributors. MIT license."
       VALUE "OriginalFilename", "rustyviewer.exe"
       VALUE "ProductName", "rustyviewer"
-      VALUE "ProductVersion", "0.3.4"
+      VALUE "ProductVersion", "0.3.5"
     END
   END
   BLOCK "VarFileInfo"
