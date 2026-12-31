@@ -4,7 +4,7 @@
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{Error, w};
@@ -181,6 +181,32 @@ fn registro(exe: &str) -> Vec<(String, String, String)> {
     v
 }
 
+/// Lo de `registro` que es solo nuestro (se borra entero) y, en claves compartidas, solo nuestro valor.
+const CLAVES_PROPIAS: [&str; 3] = [r"Software\Classes\rustyviewer.media", r"Software\Classes\Applications\rustyviewer.exe", r"Software\rustyviewer"];
+
+fn valores_en_claves_ajenas() -> Vec<(String, String)> {
+    registro("").into_iter().filter(|(c, ..)| !CLAVES_PROPIAS.iter().any(|p| c.starts_with(p))).map(|(c, n, _)| (c, n)).collect()
+}
+
+/// `--uninstall`: deshace lo que el programa puso fuera de su carpeta. Repetirlo no hace nada.
+pub fn desinstalar() {
+    // SAFETY: cadenas propias; borrar algo que no existe solo devuelve un error.
+    unsafe {
+        for clave in CLAVES_PROPIAS {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(clave));
+        }
+        for (clave, nombre) in valores_en_claves_ajenas() {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(clave), &HSTRING::from(nombre));
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    for marca in ["welcomed", "fullscreen", "volume"].into_iter().filter_map(crate::files::marca) {
+        let _ = std::fs::remove_file(&marca);
+        // Solo se quita la carpeta si quedó vacía.
+        let _ = marca.parent().map(std::fs::remove_dir);
+    }
+}
+
 /// Registra el visor y abre la página de Windows donde se elige: un programa no puede ponerse solo.
 pub fn predeterminado(h: HWND) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| Error::empty())?;
@@ -204,6 +230,14 @@ pub fn predeterminado(h: HWND) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desinstalar_no_toca_nada_ajeno() {
+        let ajenos = super::valores_en_claves_ajenas();
+        assert!(!ajenos.is_empty());
+        // En una clave compartida solo se borra el valor con nuestro nombre.
+        assert!(ajenos.iter().all(|(c, n)| n.starts_with("rustyviewer") && (c.ends_with("OpenWithProgids") || c.ends_with("RegisteredApplications"))));
+    }
+
     #[test]
     fn el_registro_cubre_todos_los_formatos() {
         let v = super::registro(r"C:\x y\v.exe");

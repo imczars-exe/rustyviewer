@@ -14,6 +14,7 @@ Community project, not official.
 - Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
 - Rename (F2), copy (Ctrl+C) and save a rotation (Ctrl+S).
+- `rustyviewer --uninstall` removes its registry entries and its data folder (`%APPDATA%\rustyviewer`).
 - Slideshow (F5); video repeat (L) and speed; the volume is remembered.
 - Arrows wrap around at both ends of the folder.
 - Remembers full screen; the right-click menu can register it as your default viewer.

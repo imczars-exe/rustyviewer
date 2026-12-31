@@ -1378,6 +1378,10 @@ unsafe fn bucle(h: HWND) {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().skip(1).any(|a| a == "--uninstall") {
+        acciones::desinstalar();
+        return Ok(());
+    }
     let archivo = files::archivo_de(std::env::args_os().skip(1)).and_then(|a| std::path::absolute(a).ok());
     // SAFETY: arranque estándar de una ventana Win32.
     unsafe {
