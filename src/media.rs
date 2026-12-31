@@ -92,6 +92,27 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
     }
 }
 
+/// Los píxeles de una foto, con el giro con el que se ve, para el portapapeles.
+pub fn pixeles_girados(ruta: &Path, giro: f32) -> Result<(u32, u32, Vec<u8>)> {
+    let wic = fabrica()?;
+    // SAFETY: decodificación con objetos locales.
+    unsafe {
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let cuadro = dec.GetFrame(0)?;
+        let giro = match (giro / 90.0).round() as i32 % 4 {
+            1 => WICBitmapTransformRotate90,
+            2 => WICBitmapTransformRotate180,
+            3 => WICBitmapTransformRotate270,
+            _ => WICBitmapTransformRotate0,
+        };
+        // El giro lee fuera de orden: se decodifica entera primero.
+        let entera = wic.CreateBitmapFromSource(&cuadro, WICBitmapCacheOnLoad)?;
+        let girada = wic.CreateBitmapFlipRotator()?;
+        girada.Initialize(&entera, giro)?;
+        pixeles(&wic, &girada.cast()?, u32::MAX)
+    }
+}
+
 /// Guarda en `destino` el trozo `zona` de `origen` (en fracciones de la imagen ya girada).
 /// Si `destino` existe (puede ser el propio original), solo se sustituye cuando la copia está entera.
 pub fn guardar_recorte(origen: &Path, destino: &Path, giro: f32, zona: [f32; 4]) -> std::io::Result<()> {

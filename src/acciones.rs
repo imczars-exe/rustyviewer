@@ -1,0 +1,155 @@
+//! Órdenes del menú de clic derecho que se piden a Windows.
+//! Todas se llaman sin el estado prestado: sus ventanas atienden mensajes.
+
+use crate::{files, media};
+use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{E_BOUNDS, HANDLE, HWND, POINT};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::UI::Shell::*;
+use windows::core::{HSTRING, Interface, PCWSTR, Result, factory};
+use windows_collections::{IIterable, IIterable_Impl, IIterator, IIterator_Impl};
+use windows_core::implement;
+
+const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
+
+thread_local!(static COMPARTIDO: RefCell<Option<(DataTransferManager, i64)>> = const { RefCell::new(None) });
+
+/// `StorageFile` se puede usar desde cualquier hilo (es un objeto ágil de WinRT),
+/// pero la biblioteca no lo declara.
+struct Agil(StorageFile);
+// SAFETY: ver arriba.
+unsafe impl Send for Agil {}
+// SAFETY: ídem.
+unsafe impl Sync for Agil {}
+
+impl Agil {
+    // Por método y no por campo: así los cierres capturan el envoltorio entero.
+    fn copia(&self) -> Agil {
+        Agil(self.0.clone())
+    }
+}
+
+/// Lista de un solo archivo: las que trae la biblioteca no admiten objetos de Windows.
+#[implement(IIterable<IStorageItem>)]
+struct Uno(Agil);
+
+impl IIterable_Impl<IStorageItem> for Uno_Impl {
+    fn First(&self) -> Result<IIterator<IStorageItem>> {
+        Ok(Recorrido(self.0.copia(), AtomicBool::new(false)).into())
+    }
+}
+
+#[implement(IIterator<IStorageItem>)]
+struct Recorrido(Agil, AtomicBool);
+
+impl IIterator_Impl<IStorageItem> for Recorrido_Impl {
+    fn Current(&self) -> Result<IStorageItem> {
+        if self.1.load(Ordering::Relaxed) { Err(E_BOUNDS.into()) } else { self.0.0.cast() }
+    }
+
+    fn HasCurrent(&self) -> Result<bool> {
+        Ok(!self.1.load(Ordering::Relaxed))
+    }
+
+    fn MoveNext(&self) -> Result<bool> {
+        self.1.store(true, Ordering::Relaxed);
+        Ok(false)
+    }
+
+    fn GetMany(&self, destino: &mut [Option<IStorageItem>]) -> Result<u32> {
+        let Some(hueco) = destino.first_mut() else { return Ok(0) };
+        if self.1.swap(true, Ordering::Relaxed) {
+            return Ok(0);
+        }
+        *hueco = Some(self.0.0.cast()?);
+        Ok(1)
+    }
+}
+
+/// El panel "Compartir" de Windows, con sus aplicaciones.
+pub fn compartir(h: HWND, ruta: &Path) -> Result<()> {
+    let archivo = Agil(StorageFile::GetFileFromPathAsync(&HSTRING::from(ruta))?.join()?);
+    let titulo = HSTRING::from(files::nombre(ruta));
+    let interop: IDataTransferManagerInterop = factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+    // SAFETY: la ventana es la propia.
+    let gestor: DataTransferManager = unsafe { interop.GetForWindow(h)? };
+    COMPARTIDO.with_borrow_mut(|anterior| -> Result<()> {
+        if let Some((g, ficha)) = anterior.take() {
+            let _ = g.RemoveDataRequested(ficha);
+        }
+        let ficha = gestor.DataRequested(&TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(move |_, pedido| {
+            if let Some(pedido) = pedido.as_ref() {
+                let datos = pedido.Request()?.Data()?;
+                datos.Properties()?.SetTitle(&titulo)?;
+                datos.SetStorageItems(&IIterable::<IStorageItem>::from(Uno(archivo.copia())), true)?;
+            }
+            Ok(())
+        }))?;
+        *anterior = Some((gestor.clone(), ficha));
+        Ok(())
+    })?;
+    // SAFETY: ídem.
+    unsafe { interop.ShowShareUIForWindow(h) }
+}
+
+/// El archivo (para pegarlo en una carpeta) y, si es una foto, también su imagen.
+pub fn copiar_archivo(h: HWND, ruta: &Path, imagen: Option<f32>) -> Result<()> {
+    // Lista de archivos: cabecera DROPFILES de 20 bytes (fWide = 1) y rutas acabadas en doble nulo.
+    let mut lista = vec![0u8; 20];
+    lista[0] = 20;
+    lista[16] = 1;
+    lista.extend(ruta.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
+    let dib = imagen.and_then(|giro| media::pixeles_girados(ruta, giro).ok()).map(|(w, h, p)| files::dib(w, h, &p));
+    // SAFETY: cada bloque tiene el tamaño de sus datos; si el portapapeles lo acepta, pasa a ser suyo.
+    unsafe {
+        OpenClipboard(Some(h))?;
+        let hecho = EmptyClipboard().and_then(|()| {
+            for (formato, datos) in [(CF_HDROP, Some(&lista)), (CF_DIB, dib.as_ref())] {
+                let Some(datos) = datos else { continue };
+                let bloque = GlobalAlloc(GMEM_MOVEABLE, datos.len())?;
+                let p = GlobalLock(bloque).cast::<u8>();
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(datos.as_ptr(), p, datos.len());
+                    let _ = GlobalUnlock(bloque);
+                    SetClipboardData(formato, Some(HANDLE(bloque.0)))?;
+                }
+            }
+            Ok(())
+        });
+        let _ = CloseClipboard();
+        hecho
+    }
+}
+
+/// El diálogo "Abrir con" de Windows.
+pub fn abrir_con(h: HWND, ruta: &Path) {
+    let ruta = HSTRING::from(ruta);
+    let datos = OPENASINFO { pcszFile: PCWSTR(ruta.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC };
+    // SAFETY: `ruta` vive durante la llamada. Cancelar devuelve error y no hay nada que avisar.
+    unsafe {
+        let _ = SHOpenWithDialog(Some(h), &datos);
+    }
+}
+
+pub fn fondo_de_pantalla(ruta: &Path) -> Result<()> {
+    // SAFETY: objeto COM local; sin monitor concreto se pone en todos.
+    unsafe {
+        let escritorio: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        escritorio.SetWallpaper(PCWSTR::null(), &HSTRING::from(ruta))
+    }
+}
+
+/// Dónde dibujar un menú de `ancho` × `alto` abierto en `p` sin salirse de la ventana.
+pub fn colocar(p: POINT, ancho: f32, alto: f32, ventana: (f32, f32)) -> (f32, f32) {
+    let f = |p: f32, lado: f32, total: f32| if p + lado > total { (p - lado).max(0.0) } else { p };
+    (f(p.x as f32, ancho, ventana.0), f(p.y as f32, alto, ventana.1))
+}

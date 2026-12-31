@@ -38,6 +38,7 @@ version = "0.2.4"
 dependencies = [
  "serde_json",
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-numerics",
 ]

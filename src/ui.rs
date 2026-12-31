@@ -30,6 +30,25 @@ const RESTAURAR: char = '\u{E923}';
 const CERRAR: char = '\u{E8BB}';
 const INFO: char = '\u{E946}';
 const RECORTAR: char = '\u{E7A8}';
+const COMPARTIR: char = '\u{E72D}';
+const COPIAR: char = '\u{E8C8}';
+const RUTA: char = '\u{E71B}';
+const ABRIR_CON: char = '\u{E7AC}';
+const ELIMINAR: char = '\u{E74D}';
+
+/// Órdenes del menú de clic derecho.
+#[derive(Clone, Copy)]
+pub enum Opcion {
+    Compartir,
+    Copiar,
+    CopiarRuta,
+    AbrirCon,
+    Ubicacion,
+    Girar,
+    Recortar,
+    Fondo,
+    Eliminar,
+}
 
 #[derive(Clone)]
 pub enum Zona {
@@ -56,6 +75,7 @@ pub enum Zona {
     Seleccion(i8, i8),
     Proporciones,
     Proporcion(usize),
+    Menu(Opcion),
     Pausa,
     Silencio,
     Volumen,
@@ -580,6 +600,53 @@ impl Lienzo<'_> {
         }
     }
 
+    /// El menú de clic derecho, donde se pulsó.
+    fn menu_contextual(&mut self, ancho: f32, alto: f32) {
+        let Some(punto) = self.app.menu else { return };
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let fija = self.app.puede_recortar();
+        // `None` es una raya entre grupos.
+        let mut filas = vec![
+            Some((COMPARTIR, t.compartir, Opcion::Compartir)),
+            Some((COPIAR, t.copiar_imagen, Opcion::Copiar)),
+            Some((RUTA, t.copiar, Opcion::CopiarRuta)),
+            None,
+            Some((ABRIR_CON, t.abrir_con, Opcion::AbrirCon)),
+            Some((CARPETA, t.ubicacion, Opcion::Ubicacion)),
+            None,
+            Some((GIRAR, t.girar, Opcion::Girar)),
+        ];
+        if fija {
+            filas.push(Some((RECORTAR, t.recortar, Opcion::Recortar)));
+            filas.push(Some((FOTO, t.fondo, Opcion::Fondo)));
+        }
+        filas.extend([None, Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
+        let (fila, raya, m) = (self.px(32.0), self.px(9.0), self.px(6.0));
+        let h: f32 = filas.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>() + m * 2.0;
+        let w = self.px(230.0);
+        let (x, mut y) = crate::acciones::colocar(punto, w, h, (ancho, alto));
+        let caja = rect(x, y, x + w, y + h);
+        self.panel(caja, self.px(12.0));
+        self.zona(caja, Zona::Nada);
+        y += m;
+        for f in filas {
+            let Some((ch, nombre, opcion)) = f else {
+                let medio = y + (raya / 2.0).floor();
+                self.g.caja(rect(x + m, medio, x + w - m, medio + 1.0), 0.0, a.borde);
+                y += raya;
+                continue;
+            };
+            let r = rect(x + m, y, x + w - m, y + fila);
+            if self.zona(r, Zona::Menu(opcion)) {
+                self.g.caja(r, self.px(8.0), a.elegido);
+            }
+            self.icono(r.left + self.px(18.0), y + fila / 2.0, ch, 14.0, a.texto);
+            self.texto(nombre, 13.0, rect(r.left + self.px(38.0), y, r.right - self.px(6.0), y + fila), a.texto, Alinear::Izquierda);
+            y += fila;
+        }
+    }
+
     /// La foto o el cuadro de video, ajustado a `area` con zoom, giro y desplazamiento.
     fn archivo(&mut self, area: D2D_RECT_F) {
         self.app.area_media = area;
@@ -688,5 +755,6 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     if l.app.recortando && l.app.menu_proporcion {
         l.menu_proporciones();
     }
+    l.menu_contextual(ancho, alto);
     l.g.terminar();
 }

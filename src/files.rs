@@ -127,6 +127,14 @@ pub struct Textos {
     pub original: &'static str,
     pub cuadrado: &'static str,
     pub no_guarda: &'static str,
+    pub compartir: &'static str,
+    pub copiar_imagen: &'static str,
+    pub abrir_con: &'static str,
+    pub girar: &'static str,
+    pub recortar: &'static str,
+    pub fondo: &'static str,
+    pub borrar: &'static str,
+    pub fallo: &'static str,
 }
 
 pub const INGLES: Textos = Textos {
@@ -151,6 +159,14 @@ pub const INGLES: Textos = Textos {
     original: "Original",
     cuadrado: "Square",
     no_guarda: "The cropped copy could not be saved.",
+    compartir: "Share",
+    copiar_imagen: "Copy",
+    abrir_con: "Open with…",
+    girar: "Rotate",
+    recortar: "Crop",
+    fondo: "Set as wallpaper",
+    borrar: "Delete",
+    fallo: "Windows could not do that.",
 };
 
 pub const ESPANOL: Textos = Textos {
@@ -175,6 +191,14 @@ pub const ESPANOL: Textos = Textos {
     original: "Original",
     cuadrado: "Cuadrado",
     no_guarda: "No se pudo guardar el recorte.",
+    compartir: "Compartir",
+    copiar_imagen: "Copiar",
+    abrir_con: "Abrir con…",
+    girar: "Girar",
+    recortar: "Recortar",
+    fondo: "Fondo de pantalla",
+    borrar: "Eliminar",
+    fallo: "Windows no pudo hacerlo.",
 };
 
 pub const COREANO: Textos = Textos {
@@ -199,6 +223,14 @@ pub const COREANO: Textos = Textos {
     original: "원본",
     cuadrado: "정사각형",
     no_guarda: "자른 사본을 저장할 수 없습니다.",
+    compartir: "공유",
+    copiar_imagen: "복사",
+    abrir_con: "연결 프로그램…",
+    girar: "회전",
+    recortar: "자르기",
+    fondo: "배경 화면으로 설정",
+    borrar: "삭제",
+    fallo: "Windows에서 작업을 수행할 수 없습니다.",
 };
 
 /// El idioma principal decide la traducción; los demás usan inglés.
@@ -227,6 +259,22 @@ pub fn idioma_inicial(args: impl Iterator<Item = OsString>) -> &'static Textos {
         // SAFETY: consulta sin parámetros.
         _ => textos_windows(unsafe { GetUserDefaultUILanguage() }),
     }
+}
+
+/// Imagen para el portapapeles (CF_DIB de 32 bits, de abajo arriba) a partir de BGRA premultiplicado.
+/// La transparencia se pega sobre blanco: muchos programas la pintarían de negro.
+pub fn dib(ancho: u32, alto: u32, bgra: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(40 + bgra.len());
+    for n in [40, ancho, alto, 1 | 32 << 16, 0, ancho * alto * 4, 0, 0, 0, 0] {
+        v.extend(n.to_le_bytes());
+    }
+    for fila in bgra.chunks_exact(ancho as usize * 4).rev() {
+        for p in fila.chunks_exact(4) {
+            let blanco = 255 - p[3];
+            v.extend([p[0].saturating_add(blanco), p[1].saturating_add(blanco), p[2].saturating_add(blanco), 255]);
+        }
+    }
+    v
 }
 
 pub fn peso(b: u64) -> String {
@@ -423,6 +471,14 @@ impl Aspecto {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn el_dib_va_de_abajo_arriba_y_sobre_blanco() {
+        // 1×2: arriba rojo opaco, abajo transparente.
+        let d = super::dib(1, 2, &[0, 0, 255, 255, 0, 0, 0, 0]);
+        assert_eq!((d.len(), d[4], d[8], d[14]), (48, 1, 2, 32));
+        assert_eq!(d[40..48], [255, 255, 255, 255, 0, 0, 255, 255]);
+    }
     #[test]
     fn el_exe_declara_la_version_del_paquete() {
         let rc = include_str!("../assets/app.rc");

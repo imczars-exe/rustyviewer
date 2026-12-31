@@ -1,6 +1,7 @@
 //! Visor de fotos y videos nativo: Direct2D, WIC y Media Foundation, sin bibliotecas externas.
 #![windows_subsystem = "windows"]
 
+mod acciones;
 mod files;
 mod gfx;
 mod media;
@@ -13,7 +14,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
-use ui::Zona;
+use ui::{Opcion, Zona};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -63,6 +64,8 @@ pub struct App {
     /// Elegida en el menú: 0 libre, 1 original, 2 cuadrado, 3.. `files::PROPORCIONES`.
     pub proporcion: usize,
     pub menu_proporcion: bool,
+    /// Menú de clic derecho abierto en este punto.
+    pub menu: Option<POINT>,
     /// Dónde empezó el arrastre del marco, y cómo estaba.
     asidero: ((f32, f32), [f32; 4]),
     /// Dónde quedó dibujada la foto entera.
@@ -110,6 +113,10 @@ enum Accion {
     Copiar,
     Ubicacion,
     GuardarRecorte,
+    Compartir,
+    CopiarArchivo,
+    AbrirCon,
+    Fondo,
 }
 
 impl App {
@@ -185,6 +192,16 @@ impl App {
         }
     }
 
+    /// Abre el menú de clic derecho si ahí está la foto o el video.
+    fn abrir_menu(&mut self, x: i32, y: i32) {
+        let m = self.area_media;
+        let (fx, fy) = (x as f32, y as f32);
+        let sobre = fx >= m.left && fx < m.right && fy >= m.top && fy < m.bottom;
+        let libre = !matches!(self.zona_en(fx, fy), Some(z) if !matches!(z, Zona::Menu(_) | Zona::Nada));
+        let hay = self.archivo.is_some() && !matches!(self.contenido, Contenido::Nada);
+        self.menu = (sobre && libre && hay && !self.recortando).then_some(POINT { x, y });
+    }
+
     /// El ratón como fracción de la foto dibujada.
     fn en_foto(&self) -> (f32, f32) {
         let v = self.vista;
@@ -242,7 +259,7 @@ impl App {
             let _ = KillTimer(Some(self.ventana), GIF);
         }
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
-        (self.recortando, self.seleccion, self.menu_proporcion) = (false, None, false);
+        (self.recortando, self.seleccion, self.menu_proporcion, self.menu) = (false, None, false, None);
         let datos = std::fs::metadata(&ruta).ok();
         self.bytes = datos.as_ref().map(|m| m.len());
         self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
@@ -429,6 +446,26 @@ impl App {
             }
             Zona::Abrir(p) => self.abrir(gfx, p),
             Zona::Carpeta(d) => self.explorar(d),
+            Zona::Menu(opcion) => {
+                self.menu = None;
+                return match opcion {
+                    Opcion::Compartir => Some(Accion::Compartir),
+                    Opcion::Copiar => Some(Accion::CopiarArchivo),
+                    Opcion::CopiarRuta => Some(Accion::Copiar),
+                    Opcion::AbrirCon => Some(Accion::AbrirCon),
+                    Opcion::Ubicacion => Some(Accion::Ubicacion),
+                    Opcion::Fondo => Some(Accion::Fondo),
+                    Opcion::Eliminar => Some(Accion::Eliminar),
+                    Opcion::Girar => {
+                        self.girar();
+                        None
+                    }
+                    Opcion::Recortar => {
+                        self.alternar_recorte();
+                        None
+                    }
+                };
+            }
             Zona::Nada => {}
         }
         None
@@ -452,7 +489,16 @@ impl App {
             Contenido::Video(v) => Some(unsafe { v.motor.GetCurrentTime() }),
             _ => None,
         };
+        // Cualquier tecla cierra el menú; Esc no hace nada más.
+        if self.menu.take().is_some() && t == VK_ESCAPE {
+            return None;
+        }
         match t {
+            // La tecla de menú, para quien no usa el ratón. shortcut: las opciones se eligen con el ratón.
+            VK_APPS => {
+                let m = self.area_media;
+                self.abrir_menu(((m.left + m.right) / 2.0) as i32, ((m.top + m.bottom) / 2.0) as i32);
+            }
             VK_LEFT | VK_RIGHT => {
                 let paso: isize = if t == VK_LEFT { -1 } else { 1 };
                 match video {
@@ -528,7 +574,39 @@ fn repintar(h: HWND) {
 unsafe fn ejecutar(h: HWND, accion: Accion) {
     // SAFETY: órdenes sobre la propia ventana, sin el estado prestado.
     unsafe {
+        let archivo = || con_estado(|e| Some((e.app.archivo.clone()?, e.app.textos()))).flatten();
+        let avisar = |r: Result<()>, m: &str| {
+            if r.is_err() {
+                MessageBoxW(Some(h), &HSTRING::from(m), w!("rustyviewer"), MB_OK | MB_ICONWARNING);
+            }
+        };
         match accion {
+            Accion::Compartir => {
+                if let Some((ruta, t)) = archivo() {
+                    avisar(acciones::compartir(h, &ruta), t.fallo);
+                }
+            }
+            Accion::CopiarArchivo => {
+                if let Some((ruta, t)) = archivo() {
+                    // El giro con el que se ve la foto; los videos se copian solo como archivo.
+                    let giro = con_estado(|e| match &e.app.contenido {
+                        Contenido::Foto(f) => Some((f.giro + e.app.giro) % 360.0),
+                        _ => None,
+                    })
+                    .flatten();
+                    avisar(acciones::copiar_archivo(h, &ruta, giro), t.fallo);
+                }
+            }
+            Accion::AbrirCon => {
+                if let Some((ruta, _)) = archivo() {
+                    acciones::abrir_con(h, &ruta);
+                }
+            }
+            Accion::Fondo => {
+                if let Some((ruta, t)) = archivo() {
+                    avisar(acciones::fondo_de_pantalla(&ruta), t.fallo);
+                }
+            }
             Accion::Minimizar => _ = ShowWindow(h, SW_MINIMIZE),
             Accion::Maximizar => _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
@@ -843,6 +921,11 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let accion = con_estado(|e| {
                     let (x, y) = (x as f32, y as f32);
                     e.app.raton = (x, y);
+                    // Con el menú abierto, un clic fuera solo lo cierra.
+                    if e.app.menu.is_some() && !matches!(e.app.zona_en(x, y), Some(Zona::Menu(_) | Zona::Nada)) {
+                        e.app.menu = None;
+                        return None;
+                    }
                     if let Some(z) = e.app.zona_en(x, y) {
                         return e.app.pulsar(&mut e.gfx, z);
                     }
@@ -873,7 +956,20 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 repintar(h);
                 return LRESULT(0);
             }
+            WM_RBUTTONUP => {
+                let (x, y) = punto(l);
+                con_estado(|e| e.app.abrir_menu(x, y));
+                repintar(h);
+                return LRESULT(0);
+            }
+            // Pulsar la barra de título o cambiar de ventana cierra el menú.
+            WM_NCLBUTTONDOWN | WM_KILLFOCUS => {
+                if con_estado(|e| e.app.menu.take()).flatten().is_some() {
+                    repintar(h);
+                }
+            }
             WM_MOUSEWHEEL => {
+                con_estado(|e| e.app.menu = None);
                 let pasos = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 con_estado(|e| e.app.rueda(pasos));
                 repintar(h);
@@ -954,7 +1050,7 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     SetCursor(LoadCursorW(None, flecha).ok());
                     return LRESULT(1);
                 }
-                if con_estado(|e| e.app.completa && !e.app.controles_visibles()) == Some(true) {
+                if con_estado(|e| e.app.completa && e.app.menu.is_none() && !e.app.controles_visibles()) == Some(true) {
                     SetCursor(None);
                     return LRESULT(1);
                 }
@@ -1054,6 +1150,7 @@ fn main() -> Result<()> {
             seleccion: None,
             proporcion: 0,
             menu_proporcion: false,
+            menu: None,
             asidero: Default::default(),
             vista: Default::default(),
             fecha: String::new(),
