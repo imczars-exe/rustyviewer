@@ -44,6 +44,7 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 
 - **Formats:** JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW, MP4, MKV, MOV, AVI and WebM, animations included.
 - **Browsing:** folder list with thumbnails, clickable path and back/forward like File Explorer.
+- **Viewing:** smooth zoom with fit, fill and actual-size shortcuts, and a full screen mode with window buttons in the corner.
 - **Quick edits:** crop, rotate and flip.
 - **Convert:** change format and size, for one photo or the whole folder.
 - **Tools:** compare two photos side by side, pick a color, camera info, paste and print.
