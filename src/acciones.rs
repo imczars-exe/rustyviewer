@@ -3,7 +3,7 @@
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName};
+use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, GPS_READWRITE, PDFF_DEFAULT, PSFormatForDisplayAlloc, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -109,13 +109,13 @@ pub fn compartir(h: HWND, ruta: &Path) -> Result<()> {
 }
 
 /// El archivo (para pegarlo en una carpeta) y, si es una foto, también su imagen.
-pub fn copiar_archivo(h: HWND, ruta: &Path, imagen: Option<f32>) -> Result<()> {
+pub fn copiar_archivo(h: HWND, ruta: &Path, imagen: Option<(f32, bool)>) -> Result<()> {
     // Lista de archivos: cabecera DROPFILES de 20 bytes (fWide = 1) y rutas acabadas en doble nulo.
     let mut lista = vec![0u8; 20];
     lista[0] = 20;
     lista[16] = 1;
     lista.extend(ruta.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
-    let dib = imagen.and_then(|giro| media::pixeles_girados(ruta, giro).ok()).map(|(w, h, p)| files::dib(w, h, &p));
+    let dib = imagen.and_then(|(giro, espejo)| media::pixeles_girados(ruta, giro, espejo).ok()).map(|(w, h, p)| files::dib(w, h, &p));
     // SAFETY: cada bloque tiene el tamaño de sus datos; si el portapapeles lo acepta, pasa a ser suyo.
     unsafe {
         OpenClipboard(Some(h))?;
@@ -134,6 +134,41 @@ pub fn copiar_archivo(h: HWND, ruta: &Path, imagen: Option<f32>) -> Result<()> {
         });
         let _ = CloseClipboard();
         hecho
+    }
+}
+
+/// El asistente de impresión de Windows.
+pub fn imprimir(h: HWND, ruta: &Path) -> Result<()> {
+    // SAFETY: la ruta vive durante la llamada.
+    let abierto = unsafe { ShellExecuteW(Some(h), w!("print"), &HSTRING::from(ruta), None, None, SW_SHOWNORMAL) };
+    if abierto.0 as isize > 32 { Ok(()) } else { Err(Error::empty()) }
+}
+
+/// Cámara, fecha de la toma y exposición, ya en el formato de Windows. Vacío lo que no conste.
+pub fn toma(ruta: &Path) -> [String; 3] {
+    // SAFETY: objetos COM locales; las cadenas que devuelve Windows se liberan tras copiarlas.
+    unsafe {
+        let Ok(datos) = SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&HSTRING::from(ruta), None, GPS_DEFAULT) else { return Default::default() };
+        let leer = |nombre: PCWSTR| -> String {
+            let mut clave = PROPERTYKEY::default();
+            if PSGetPropertyKeyFromName(nombre, &mut clave).is_err() {
+                return String::new();
+            }
+            let Ok(valor) = datos.GetValue(&clave) else { return String::new() };
+            let Ok(p) = PSFormatForDisplayAlloc(&clave, &valor, PDFF_DEFAULT) else { return String::new() };
+            let texto = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0.cast()));
+            texto.replace(['\u{200E}', '\u{200F}'], "")
+        };
+        let camara = leer(w!("System.Photo.CameraModel"));
+        let tomada = leer(w!("System.Photo.DateTaken"));
+        let exposicion = [w!("System.Photo.FNumber"), w!("System.Photo.ExposureTime"), w!("System.Photo.ISOSpeed"), w!("System.Photo.FocalLength")]
+            .map(leer)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        [camara, tomada, exposicion]
     }
 }
 
@@ -200,7 +235,7 @@ pub fn desinstalar() {
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
-    for marca in ["welcomed", "fullscreen", "volume", "enlarge"].into_iter().filter_map(crate::files::marca) {
+    for marca in ["welcomed", "fullscreen", "volume", "enlarge", "order"].into_iter().filter_map(crate::files::marca) {
         let _ = std::fs::remove_file(&marca);
         // Solo se quita la carpeta si quedó vacía.
         let _ = marca.parent().map(std::fs::remove_dir);

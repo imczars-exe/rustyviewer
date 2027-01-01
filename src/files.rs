@@ -7,7 +7,9 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW};
 use windows::core::HSTRING;
 
-pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico", "jxl"];
+pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico", "jxl", "psd", "svg", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
+/// De cámara: Windows los abre con su extensión gratuita de imágenes RAW.
+pub const RAW: &[&str] = &["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
 pub const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
 
 pub fn extension(p: &Path) -> String {
@@ -133,8 +135,41 @@ impl Campo {
 }
 
 /// El cuadro que Windows apunta en `System.Photo.Orientation` para un giro a la derecha.
-pub fn orientacion(giro: f32) -> u16 {
-    [1, 6, 3, 8][(giro / 90.0).round() as usize % 4]
+pub fn orientacion(giro: f32, espejo: bool) -> u16 {
+    let i = (giro / 90.0).round() as usize % 4;
+    if espejo { [2, 5, 4, 7][i] } else { [1, 6, 3, 8][i] }
+}
+
+/// La postura que apunta una foto: giro y, después, volteo de lado a lado.
+pub fn de_orientacion(o: u32) -> (f32, bool) {
+    match o {
+        2 => (0.0, true),
+        3 => (180.0, false),
+        4 => (180.0, true),
+        5 => (90.0, true),
+        6 => (90.0, false),
+        7 => (270.0, true),
+        8 => (270.0, false),
+        _ => (0.0, false),
+    }
+}
+
+/// Junta lo que apunta la cámara con lo que se ha girado y volteado al verla.
+pub fn componer(camara: (f32, bool), giro: f32, espejo: bool) -> (f32, bool) {
+    // Sobre una foto ya volteada, girar a un lado es girar al otro antes de voltear.
+    let giro = if camara.1 { -giro } else { giro };
+    ((camara.0 + giro).rem_euclid(360.0), camara.1 ^ espejo)
+}
+
+/// El punto de la foto (en fracciones) que se ve en `(x, y)` de la foto tal como se muestra.
+pub fn en_original(x: f32, y: f32, giro: f32, espejo: bool) -> (f32, f32) {
+    let x = if espejo { 1.0 - x } else { x };
+    match (giro / 90.0).round() as i32 % 4 {
+        1 => (y, 1.0 - x),
+        2 => (1.0 - x, 1.0 - y),
+        3 => (1.0 - y, x),
+        _ => (x, y),
+    }
 }
 
 /// La velocidad siguiente del video, en bucle.
@@ -150,6 +185,27 @@ pub fn leer_volumen(s: &str) -> Option<(f64, bool)> {
     Some((v, m == "1"))
 }
 
+/// Cómo se ordenan los archivos de la carpeta.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Orden {
+    #[default]
+    Nombre,
+    /// Lo más reciente primero.
+    Fecha,
+    /// Lo más pesado primero.
+    Peso,
+}
+
+impl Orden {
+    pub fn siguiente(self) -> Self {
+        match self {
+            Self::Nombre => Self::Fecha,
+            Self::Fecha => Self::Peso,
+            Self::Peso => Self::Nombre,
+        }
+    }
+}
+
 /// Orden del Explorador: "foto2" antes que "foto10".
 fn ordenar(v: &mut [PathBuf]) {
     v.sort_by(|a, b| {
@@ -160,8 +216,10 @@ fn ordenar(v: &mut [PathBuf]) {
 }
 
 /// Subcarpetas y fotos/videos de una carpeta.
-pub fn listar(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub fn listar(dir: &Path, orden: Orden) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mut carpetas, mut archivos) = (Vec::new(), Vec::new());
+    // Lo que pide el orden por fecha o peso ya viene al leer la carpeta: no cuesta nada más.
+    let mut claves = std::collections::HashMap::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         let Ok(tipo) = e.file_type() else { continue };
@@ -170,11 +228,19 @@ pub fn listar(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 carpetas.push(p);
             }
         } else if IMAGENES.contains(&extension(&p).as_str()) || es_video(&p) {
+            if orden != Orden::Nombre
+                && let Ok(m) = e.metadata()
+            {
+                claves.insert(p.clone(), if orden == Orden::Fecha { std::os::windows::fs::MetadataExt::last_write_time(&m) } else { m.len() });
+            }
             archivos.push(p);
         }
     }
     ordenar(&mut carpetas);
     ordenar(&mut archivos);
+    if orden != Orden::Nombre {
+        archivos.sort_by_key(|p| std::cmp::Reverse(claves.get(p).copied().unwrap_or(0)));
+    }
     (carpetas, archivos)
 }
 
@@ -270,6 +336,25 @@ pub struct Textos {
     pub pausa: &'static str,
     pub silencio: &'static str,
     pub repetir: &'static str,
+    pub atajos: &'static str,
+    pub lista_atajos: &'static [(&'static str, &'static str)],
+    pub guardar_como: &'static str,
+    pub tamano_nuevo: &'static str,
+    pub toda_carpeta: &'static str,
+    pub convertidas: &'static str,
+    pub fallidas: &'static str,
+    pub voltear: &'static str,
+    pub cuentagotas: &'static str,
+    pub comparar: &'static str,
+    pub cuadro: &'static str,
+    pub guardar_cuadro: &'static str,
+    pub orden_nombre: &'static str,
+    pub orden_fecha: &'static str,
+    pub orden_peso: &'static str,
+    pub imprimir: &'static str,
+    pub camara: &'static str,
+    pub tomada: &'static str,
+    pub exposicion: &'static str,
 }
 
 pub const INGLES: Textos = Textos {
@@ -322,6 +407,50 @@ pub const INGLES: Textos = Textos {
     repetir: "Repeat",
     no_renombra: "Could not rename the file.",
     fallo: "Windows could not do that.",
+    orden_nombre: "Sort: name",
+    orden_fecha: "Sort: date",
+    orden_peso: "Sort: size",
+    imprimir: "Print",
+    camara: "Camera",
+    tomada: "Taken",
+    exposicion: "Exposure",
+    cuadro: "frame",
+    guardar_cuadro: "Save frame",
+    guardar_como: "Save as…",
+    tamano_nuevo: "Size",
+    toda_carpeta: "Every photo in the folder (keeping their names)",
+    convertidas: "Converted",
+    fallidas: "Failed",
+    voltear: "Flip",
+    cuentagotas: "Pick a color",
+    comparar: "Compare",
+    atajos: "Shortcuts",
+    lista_atajos: &[
+        ("← →", "Previous / next"),
+        ("Wheel  + −", "Zoom"),
+        ("0  ·  Ctrl+1", "Fit / 100 %"),
+        ("F", "Full screen"),
+        ("I", "Info"),
+        ("R  ·  H V", "Rotate / flip"),
+        ("C", "Crop"),
+        ("P", "Pick a color"),
+        ("D", "Compare"),
+        ("O", "Sort"),
+        ("F5", "Slideshow"),
+        ("Tab", "Folder list"),
+        ("F2", "Rename"),
+        ("Del  ·  Ctrl+Z", "Delete / undo"),
+        ("Ctrl+C  ·  Ctrl+V", "Copy / paste"),
+        ("Ctrl+S", "Save rotation / frame"),
+        ("Ctrl+Shift+S", "Save as"),
+        ("Ctrl+P", "Print"),
+        ("Space", "Play / pause"),
+        ("↑ ↓  ·  M", "Volume / mute"),
+        (",  .", "Frame by frame"),
+        ("L  ·  T", "Repeat / subtitles"),
+        ("F1", "This list"),
+        ("Esc  ·  Q", "Close / quit"),
+    ],
 };
 
 pub const ESPANOL: Textos = Textos {
@@ -374,6 +503,50 @@ pub const ESPANOL: Textos = Textos {
     repetir: "Repetir",
     no_renombra: "No se pudo cambiar el nombre.",
     fallo: "Windows no pudo hacerlo.",
+    orden_nombre: "Orden: nombre",
+    orden_fecha: "Orden: fecha",
+    orden_peso: "Orden: tamaño",
+    imprimir: "Imprimir",
+    camara: "Cámara",
+    tomada: "Tomada",
+    exposicion: "Exposición",
+    cuadro: "cuadro",
+    guardar_cuadro: "Guardar cuadro",
+    guardar_como: "Guardar como…",
+    tamano_nuevo: "Tamaño",
+    toda_carpeta: "Todas las fotos de la carpeta (con sus nombres)",
+    convertidas: "Convertidas",
+    fallidas: "Con error",
+    voltear: "Voltear",
+    cuentagotas: "Cuentagotas",
+    comparar: "Comparar",
+    atajos: "Atajos",
+    lista_atajos: &[
+        ("← →", "Anterior / siguiente"),
+        ("Rueda  + −", "Acercar / alejar"),
+        ("0  ·  Ctrl+1", "Ajustar / 100 %"),
+        ("F", "Pantalla completa"),
+        ("I", "Información"),
+        ("R  ·  H V", "Girar / voltear"),
+        ("C", "Recortar"),
+        ("P", "Cuentagotas"),
+        ("D", "Comparar"),
+        ("O", "Cambiar el orden"),
+        ("F5", "Presentación"),
+        ("Tab", "Lista de la carpeta"),
+        ("F2", "Renombrar"),
+        ("Supr  ·  Ctrl+Z", "Borrar / deshacer"),
+        ("Ctrl+C  ·  Ctrl+V", "Copiar / pegar"),
+        ("Ctrl+S", "Guardar giro / cuadro"),
+        ("Ctrl+Mayús+S", "Guardar como"),
+        ("Ctrl+P", "Imprimir"),
+        ("Espacio", "Reproducir / pausa"),
+        ("↑ ↓  ·  M", "Volumen / silencio"),
+        (",  .", "Cuadro a cuadro"),
+        ("L  ·  T", "Repetir / subtítulos"),
+        ("F1", "Esta lista"),
+        ("Esc  ·  Q", "Cerrar / salir"),
+    ],
 };
 
 pub const COREANO: Textos = Textos {
@@ -426,6 +599,50 @@ pub const COREANO: Textos = Textos {
     repetir: "반복",
     no_renombra: "이름을 바꿀 수 없습니다.",
     fallo: "Windows에서 작업을 수행할 수 없습니다.",
+    orden_nombre: "정렬: 이름",
+    orden_fecha: "정렬: 날짜",
+    orden_peso: "정렬: 크기",
+    imprimir: "인쇄",
+    camara: "카메라",
+    tomada: "촬영한 날짜",
+    exposicion: "노출",
+    cuadro: "프레임",
+    guardar_cuadro: "프레임 저장",
+    guardar_como: "다른 이름으로 저장…",
+    tamano_nuevo: "크기",
+    toda_carpeta: "폴더의 모든 사진 (이름 유지)",
+    convertidas: "변환됨",
+    fallidas: "실패",
+    voltear: "좌우 반전",
+    cuentagotas: "색상 추출",
+    comparar: "비교",
+    atajos: "단축키",
+    lista_atajos: &[
+        ("← →", "이전 / 다음"),
+        ("휠  + −", "확대 / 축소"),
+        ("0  ·  Ctrl+1", "맞춤 / 100 %"),
+        ("F", "전체 화면"),
+        ("I", "정보"),
+        ("R  ·  H V", "회전 / 반전"),
+        ("C", "자르기"),
+        ("P", "색상 추출"),
+        ("D", "비교"),
+        ("O", "정렬 바꾸기"),
+        ("F5", "슬라이드 쇼"),
+        ("Tab", "폴더 목록"),
+        ("F2", "이름 바꾸기"),
+        ("Del  ·  Ctrl+Z", "삭제 / 취소"),
+        ("Ctrl+C  ·  Ctrl+V", "복사 / 붙여넣기"),
+        ("Ctrl+S", "회전 / 프레임 저장"),
+        ("Ctrl+Shift+S", "다른 이름으로 저장"),
+        ("Ctrl+P", "인쇄"),
+        ("Space", "재생 / 일시정지"),
+        ("↑ ↓  ·  M", "볼륨 / 음소거"),
+        (",  .", "프레임 이동"),
+        ("L  ·  T", "반복 / 자막"),
+        ("F1", "이 목록"),
+        ("Esc  ·  Q", "닫기 / 종료"),
+    ],
 };
 
 /// El idioma principal decide la traducción; los demás usan inglés.
@@ -774,7 +991,15 @@ mod tests {
     #[test]
     fn giro_velocidad_y_volumen() {
         use super::{leer_volumen, orientacion, otra_velocidad};
-        assert_eq!([0.0, 90.0, 180.0, 270.0].map(orientacion), [1, 6, 3, 8]);
+        assert_eq!([0.0, 90.0, 180.0, 270.0].map(|g| orientacion(g, false)), [1, 6, 3, 8]);
+        // Lo que se escribe es lo que se vuelve a leer.
+        for o in 1..=8 {
+            let (g, e) = super::de_orientacion(o);
+            assert_eq!(orientacion(g, e), o as u16);
+        }
+        assert_eq!(super::componer((90.0, true), 90.0, false), (0.0, true));
+        assert_eq!(super::en_original(0.0, 0.0, 90.0, false), (0.0, 1.0));
+        assert_eq!(super::en_original(0.0, 0.0, 0.0, true), (1.0, 0.0));
         assert_eq!((otra_velocidad(1.0), otra_velocidad(2.0), otra_velocidad(0.5)), (1.25, 0.5, 1.0));
         assert_eq!((leer_volumen("0.5 1"), leer_volumen("7 0"), leer_volumen("x")), (Some((0.5, true)), None, None));
     }

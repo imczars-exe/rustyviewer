@@ -3,6 +3,8 @@
 
 mod acciones;
 mod carga;
+mod exportar;
+mod extras;
 mod files;
 mod gfx;
 mod media;
@@ -79,6 +81,11 @@ pub struct App {
     pub completa: bool,
     /// Las fotos pequeñas se estiran hasta llenar la ventana.
     pub ampliar: bool,
+    pub orden: files::Orden,
+    /// Rutas enviadas a la Papelera, para deshacer.
+    borrados: Vec<PathBuf>,
+    /// Cámara, fecha de la toma y exposición; se lee al mostrar la información.
+    pub toma: Option<[String; 3]>,
     /// El campo de "Renombrar", mientras está abierto.
     pub nombre_nuevo: Option<files::Campo>,
     pub repetir: bool,
@@ -90,11 +97,24 @@ pub struct App {
     pub maximizada: bool,
     pub zoom: f32,
     pub giro: f32,
+    pub espejo: bool,
+    /// El cuentagotas está puesto, y el color que hay bajo el ratón.
+    pub cuentagotas: bool,
+    pub color: Option<[u8; 3]>,
+    /// La segunda foto cuando se compara: su archivo y su imagen.
+    pub comparar: Option<(PathBuf, media::Foto)>,
+    /// Los del video abierto, y si se muestran.
+    pub subtitulos: Vec<extras::Subtitulo>,
+    pub con_subtitulos: bool,
+    /// El panel de atajos está abierto.
+    pub atajos: bool,
     pub despl: (f32, f32),
     /// Zoom y desplazamiento de los que se viene deslizando, y desde cuándo.
     pub desde: Option<(f32, (f32, f32), Instant)>,
     cargador: carga::Cargador,
     pub cuadro: usize,
+    /// La animación está detenida.
+    pub pausada: bool,
     /// Cuándo toca el cuadro siguiente de una animación.
     toca: Instant,
     pub volumen: f64,
@@ -142,6 +162,12 @@ enum Accion {
     CopiarArchivo,
     AbrirCon,
     Fondo,
+    Pegar,
+    Imprimir,
+    Deshacer,
+    GuardarComo,
+    CopiarColor,
+    GuardarCuadro,
 }
 
 impl App {
@@ -171,14 +197,87 @@ impl App {
     /// que de serie no abre JPEG XL.
     pub fn puede_recortar(&self) -> bool {
         matches!(&self.contenido, Contenido::Foto(f) if !f.animada())
-            && !self.archivo.as_ref().is_some_and(|p| files::extension(p) == "jxl")
+            // Windows no los escribe, y guardar sobre un RAW destruiría el negativo.
+            && !self.archivo.as_ref().is_some_and(|p| {
+                let e = files::extension(p);
+                ["jxl", "psd", "svg"].contains(&e.as_str()) || files::RAW.contains(&e.as_str())
+            })
+    }
+
+    /// Una foto que se puede "Guardar como": el SVG, que es un dibujo, no.
+    pub fn se_exporta(&self) -> bool {
+        matches!(self.contenido, Contenido::Foto(_)) && self.archivo.as_ref().is_some_and(|p| files::extension(p) != "svg")
     }
 
     /// Medidas de la foto tal como se ve, ya girada.
     pub fn medidas_vistas(&self) -> (u32, u32) {
         let (w, h) = self.medidas();
-        let propio = if let Contenido::Foto(f) = &self.contenido { f.giro } else { 0.0 };
-        if ((propio + self.giro) / 90.0).round() as i32 % 2 != 0 { (h, w) } else { (w, h) }
+        if (self.postura().0 / 90.0).round() as i32 % 2 != 0 { (h, w) } else { (w, h) }
+    }
+
+    /// Giro y volteo con los que se ve lo abierto.
+    pub fn postura(&self) -> (f32, bool) {
+        let camara = if let Contenido::Foto(f) = &self.contenido { (f.giro, f.espejo) } else { (0.0, false) };
+        files::componer(camara, self.giro, self.espejo)
+    }
+
+    /// `H` voltea de lado a lado; `V`, de arriba abajo (lo mismo más media vuelta).
+    fn voltear(&mut self, vertical: bool) {
+        self.espejo = !self.espejo;
+        if vertical {
+            self.giro = (self.giro + 180.0) % 360.0;
+        }
+        if self.recortando {
+            self.marco_inicial();
+        }
+    }
+
+    fn alternar_cuentagotas(&mut self) {
+        self.cuentagotas = !self.cuentagotas && matches!(self.contenido, Contenido::Foto(_));
+        self.color = None;
+    }
+
+    /// El color de la foto bajo el ratón.
+    fn mirar_color(&mut self, gfx: &gfx::Gfx) {
+        self.color = None;
+        let (x, y) = self.en_foto();
+        let Contenido::Foto(f) = &self.contenido else { return };
+        let (giro, espejo) = self.postura();
+        if !self.cuentagotas || !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+            return;
+        }
+        let (u, v) = files::en_original(x, y, giro, espejo);
+        let Some((bmp, _)) = f.cuadros.get(self.cuadro) else { return };
+        // SAFETY: consulta a un bitmap propio.
+        let m = unsafe { bmp.GetPixelSize() };
+        let punto = |f: f32, lado: u32| ((f * lado as f32) as u32).min(lado.saturating_sub(1));
+        self.color = gfx.leer(bmp, punto(u, m.width), punto(v, m.height), 1, 1).map(|p| [p[2], p[1], p[0]]);
+    }
+
+    /// `D`: la foto abierta y, a su lado, la siguiente, con el mismo zoom. Otra vez, se quita.
+    fn alternar_comparar(&mut self, gfx: &gfx::Gfx) {
+        if self.comparar.take().is_some() {
+            return;
+        }
+        (self.zoom, self.despl, self.desde) = (0.0, (0.0, 0.0), None);
+        self.comparar_con(gfx, 1);
+    }
+
+    /// Cambia la foto de la derecha por la que esté `paso` más allá, saltando la abierta y los videos.
+    fn comparar_con(&mut self, gfx: &gfx::Gfx, paso: isize) {
+        let Some(abierta) = self.posicion() else { return };
+        let total = self.archivos.len() as isize;
+        let desde = self.comparar.as_ref().and_then(|c| self.archivos.iter().position(|p| *p == c.0)).unwrap_or(abierta) as isize;
+        for i in 1..total {
+            let ruta = &self.archivos[(desde + i * paso).rem_euclid(total) as usize];
+            if self.posicion() != self.archivos.iter().position(|p| p == ruta)
+                && !files::es_video(ruta)
+                && let Ok(foto) = media::cargar_ya(gfx, ruta)
+            {
+                self.comparar = Some((ruta.clone(), foto));
+                return;
+            }
+        }
     }
 
     pub fn proporcion_elegida(&self) -> Option<(u32, u32)> {
@@ -213,7 +312,8 @@ impl App {
     }
 
     fn girar(&mut self) {
-        self.giro = (self.giro + 90.0) % 360.0;
+        // Volteada, sumar giro la movería hacia el otro lado.
+        self.giro = (self.giro + if self.espejo { 270.0 } else { 90.0 }) % 360.0;
         if self.recortando {
             self.marco_inicial();
         }
@@ -228,7 +328,7 @@ impl App {
 
     /// Solo se ofrece si el giro se puede escribir sin perder nada: nunca en formatos que no se guardan.
     pub fn puede_guardar_giro(&self) -> bool {
-        self.giro != 0.0
+        (self.giro != 0.0 || self.espejo)
             && self.puede_recortar()
             && self.archivo.as_ref().is_some_and(|p| ["jpg", "jpeg", "png", "bmp"].contains(&files::extension(p).as_str()))
     }
@@ -313,13 +413,15 @@ impl App {
     }
 
     fn releer(&mut self) {
-        (self.carpetas, self.archivos) = self.carpeta_visible().map(|d| files::listar(&d)).unwrap_or_default();
+        (self.carpetas, self.archivos) = self.carpeta_visible().map(|d| files::listar(&d, self.orden)).unwrap_or_default();
     }
 
     fn abrir(&mut self, gfx: &mut gfx::Gfx, ruta: PathBuf) {
         // Soltar primero el video anterior: deja de sonar aunque el nuevo tarde o falle.
         self.contenido = Contenido::Nada;
         (self.zoom, self.giro, self.despl, self.cuadro) = (0.0, 0.0, (0.0, 0.0), 0);
+        self.pausada = false;
+        (self.espejo, self.cuentagotas, self.color, self.comparar) = (false, false, None, None);
         self.desde = None;
         (self.recortando, self.seleccion, self.menu_proporcion, self.menu) = (false, None, false, None);
         self.nombre_nuevo = None;
@@ -327,6 +429,8 @@ impl App {
         self.bytes = datos.as_ref().map(|m| m.len());
         self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
         self.serie += 1;
+        self.toma = None;
+        self.subtitulos = if files::es_video(&ruta) { extras::subtitulos_de(&ruta) } else { Vec::new() };
         if files::es_video(&ruta) {
             if gfx.acelerar() {
                 // Las miniaturas eran del dibujo anterior: se vuelven a pedir.
@@ -444,6 +548,19 @@ impl App {
         self.zoom_a(if (self.zoom - nivel).abs() < 0.01 { 0.0 } else { nivel }, (0.0, 0.0));
     }
 
+    fn cambiar_orden(&mut self) {
+        self.orden = self.orden.siguiente();
+        if let Some(marca) = files::marca("order") {
+            // Sin marca, por nombre.
+            files::recordar(&marca, self.orden != files::Orden::Nombre);
+            if self.orden != files::Orden::Nombre {
+                let _ = std::fs::write(marca, if self.orden == files::Orden::Peso { "size" } else { "date" });
+            }
+        }
+        self.seguir = true;
+        self.releer();
+    }
+
     fn alternar_ampliar(&mut self) {
         self.ampliar = !self.ampliar;
         if let Some(marca) = files::marca("enlarge") {
@@ -458,7 +575,13 @@ impl App {
         let tope = (8.0 / self.encaje().0).log2().max(0.0);
         let nuevo = (self.zoom + pasos).clamp(self.zoom.min(0.0), tope);
         let m = self.area_media;
-        let ancla = punto.map_or((0.0, 0.0), |(x, y)| (x - (m.left + m.right) / 2.0, y - (m.top + m.bottom) / 2.0));
+        let ancla = punto.map_or((0.0, 0.0), |(mut x, y)| {
+            // Comparando, las dos mitades acercan igual: cuenta el punto dentro de la suya.
+            if self.comparar.is_some() && x > m.right {
+                x -= m.right - m.left;
+            }
+            (x - (m.left + m.right) / 2.0, y - (m.top + m.bottom) / 2.0)
+        });
         self.zoom_a(nuevo, ancla);
     }
 
@@ -500,7 +623,7 @@ impl App {
         if self.explorando.is_none()
             && let Some(d) = dir
         {
-            (self.carpetas, self.archivos) = files::listar(d);
+            (self.carpetas, self.archivos) = files::listar(d, self.orden);
         } else {
             self.releer();
         }
@@ -513,7 +636,44 @@ impl App {
         }
     }
 
+    /// Un video o una animación detenida: lo que se ve se puede guardar como imagen.
+    pub fn hay_cuadro(&self) -> bool {
+        match &self.contenido {
+            Contenido::Video(_) => true,
+            Contenido::Foto(f) => f.animada() && self.pausada,
+            _ => false,
+        }
+    }
+
+    /// `,` y `.`: un cuadro atrás o adelante.
+    fn paso(&mut self, gfx: &gfx::Gfx, adelante: bool) {
+        match &mut self.contenido {
+            Contenido::Video(v) => v.paso(adelante),
+            Contenido::Foto(f) if f.animada() => {
+                self.pausada = true;
+                let n = f.cuadros.len();
+                if adelante {
+                    f.avanzar(gfx, &mut self.cuadro);
+                } else if n > 1 {
+                    // shortcut: WebP y AVIF animados se leen cuadro a cuadro y solo van hacia delante.
+                    self.cuadro = (self.cuadro + n - 1) % n;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn pausar(&mut self) {
+        if matches!(&self.contenido, Contenido::Foto(f) if f.animada()) {
+            self.pausada = !self.pausada;
+            if !self.pausada {
+                // Serie nueva: el aviso que quedara pendiente ya no cuenta.
+                self.serie += 1;
+                self.toca = Instant::now();
+                despertar(self.ventana, self.toca, self.serie);
+            }
+            return;
+        }
         let Contenido::Video(v) = &self.contenido else { return };
         // SAFETY: órdenes al motor de video.
         unsafe {
@@ -596,6 +756,8 @@ impl App {
             Zona::Acercar => self.zoom_en(0.25, None),
             Zona::Ajustar => self.zoom_a(0.0, (0.0, 0.0)),
             Zona::Girar => self.girar(),
+            Zona::Comparando => self.alternar_comparar(gfx),
+            Zona::CerrarAtajos => self.atajos = false,
             Zona::Recortar => self.alternar_recorte(),
             Zona::Cancelar => self.alternar_recorte(),
             Zona::Proporciones => self.menu_proporcion = !self.menu_proporcion,
@@ -641,6 +803,29 @@ impl App {
                         None
                     }
                     Opcion::Predeterminado => Some(Accion::Predeterminado),
+                    Opcion::Imprimir => Some(Accion::Imprimir),
+                    Opcion::GuardarCuadro => Some(Accion::GuardarCuadro),
+                    Opcion::GuardarComo => Some(Accion::GuardarComo),
+                    Opcion::Voltear => {
+                        self.voltear(false);
+                        None
+                    }
+                    Opcion::Cuentagotas => {
+                        self.alternar_cuentagotas();
+                        None
+                    }
+                    Opcion::Comparar => {
+                        self.alternar_comparar(gfx);
+                        None
+                    }
+                    Opcion::Atajos => {
+                        self.atajos = true;
+                        None
+                    }
+                    Opcion::Orden => {
+                        self.cambiar_orden();
+                        None
+                    }
                     Opcion::Ampliar => {
                         self.alternar_ampliar();
                         None
@@ -713,13 +898,23 @@ impl App {
                 _ => {}
             }
             return match t {
+                VK_V => Some(Accion::Pegar),
+                VK_Z if !self.borrados.is_empty() => Some(Accion::Deshacer),
+                VK_P if self.archivo.is_some() => Some(Accion::Imprimir),
                 VK_C if self.archivo.is_some() => Some(Accion::CopiarArchivo),
+                VK_S if mayus && self.se_exporta() => Some(Accion::GuardarComo),
+                VK_S if self.hay_cuadro() => Some(Accion::GuardarCuadro),
                 VK_S if self.puede_guardar_giro() => Some(Accion::GuardarGiro),
                 _ => None,
             };
         }
         // Cualquier tecla cierra el menú; Esc no hace nada más.
         if self.menu.take().is_some() && t == VK_ESCAPE {
+            return None;
+        }
+        // Con los atajos a la vista, Esc y F1 solo los quitan.
+        if t == VK_F1 || (self.atajos && t == VK_ESCAPE) {
+            self.atajos = !self.atajos && t == VK_F1;
             return None;
         }
         match t {
@@ -730,6 +925,10 @@ impl App {
             }
             VK_LEFT | VK_RIGHT => {
                 let paso: isize = if t == VK_LEFT { -1 } else { 1 };
+                if self.comparar.is_some() {
+                    self.comparar_con(gfx, paso);
+                    return None;
+                }
                 match video {
                     Some(ahora) => self.ir_a(ahora + 5.0 * paso as f64),
                     None => self.saltar(gfx, paso),
@@ -740,12 +939,22 @@ impl App {
             VK_UP => self.poner_volumen(self.volumen + 0.05, false),
             VK_DOWN => self.poner_volumen(self.volumen - 0.05, false),
             VK_SPACE => self.pausar(),
+            VK_OEM_COMMA => self.paso(gfx, false),
+            VK_OEM_PERIOD => self.paso(gfx, true),
             VK_TAB => self.paneles = !self.paneles,
             VK_M => self.poner_volumen(self.volumen, !self.silencio),
             VK_R => self.girar(),
             VK_F2 => self.empezar_renombrar(),
             VK_F5 if self.archivos.len() > 1 => return Some(Accion::Presentar),
             VK_L => self.alternar_repetir(),
+            VK_O => self.cambiar_orden(),
+            VK_H => self.voltear(false),
+            VK_V => self.voltear(true),
+            VK_P => self.alternar_cuentagotas(),
+            VK_D => self.alternar_comparar(gfx),
+            VK_T => self.con_subtitulos = !self.con_subtitulos,
+            VK_ESCAPE if self.cuentagotas => self.alternar_cuentagotas(),
+            VK_ESCAPE if self.comparar.is_some() => self.alternar_comparar(gfx),
             VK_C => self.alternar_recorte(),
             VK_RETURN if self.recortando => return Some(Accion::GuardarRecorte),
             VK_ESCAPE if self.menu_proporcion => self.menu_proporcion = false,
@@ -844,7 +1053,7 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
                 if let Some((ruta, t)) = archivo() {
                     // El giro con el que se ve la foto; los videos se copian solo como archivo.
                     let giro = con_estado(|e| match &e.app.contenido {
-                        Contenido::Foto(f) => Some((f.giro + e.app.giro) % 360.0),
+                        Contenido::Foto(_) => Some(e.app.postura()),
                         _ => None,
                     })
                     .flatten();
@@ -881,10 +1090,50 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Accion::Completa => pantalla_completa(h),
             Accion::Eliminar => eliminar(h),
+            Accion::Pegar => {
+                if let Some(ruta) = extras::pegar(h) {
+                    con_estado(|e| e.app.abrir(&mut e.gfx, ruta));
+                    repintar(h);
+                }
+            }
+            Accion::Imprimir => {
+                if let Some((ruta, t)) = archivo() {
+                    avisar(acciones::imprimir(h, &ruta), t.fallo);
+                }
+            }
+            Accion::Deshacer => {
+                let t = con_estado(|e| {
+                    let ruta = e.app.borrados.pop()?;
+                    if !extras::restaurar(&ruta) {
+                        return Some(e.app.textos().fallo);
+                    }
+                    e.app.abrir(&mut e.gfx, ruta);
+                    e.app.releer();
+                    None
+                })
+                .flatten();
+                if let Some(t) = t {
+                    avisar(Err(Error::empty()), t);
+                }
+                repintar(h);
+            }
             Accion::Renombrar => renombrar(h),
             Accion::GuardarGiro => guardar_giro(h),
             Accion::Presentar => presentar(h),
             Accion::GuardarRecorte => guardar_recorte(h),
+            Accion::GuardarCuadro => guardar_cuadro(h),
+            Accion::GuardarComo => guardar_como(h),
+            Accion::CopiarColor => {
+                if let Some([r, g, b]) = con_estado(|e| {
+                    e.app.cuentagotas = false;
+                    e.app.color.take()
+                })
+                .flatten()
+                {
+                    copiar(h, Path::new(&format!("#{r:02X}{g:02X}{b:02X}")));
+                }
+                repintar(h);
+            }
             Accion::Copiar | Accion::Ubicacion => {
                 let Some(ruta) = con_estado(|e| e.app.archivo.clone()).flatten() else { return };
                 if matches!(accion, Accion::Copiar) { copiar(h, &ruta) } else { mostrar(&ruta) }
@@ -920,20 +1169,20 @@ unsafe fn renombrar(h: HWND) {
 }
 
 unsafe fn guardar_giro(h: HWND) {
-    let Some((ruta, propio, extra, t)) = con_estado(|e| {
+    let Some((ruta, (total, espejo), t)) = con_estado(|e| {
         let a = &e.app;
         let Contenido::Foto(f) = &a.contenido else { return None };
-        a.puede_guardar_giro().then(|| Some((a.archivo.clone()?, f.giro, a.giro, a.textos())))?
+        let _ = f;
+        a.puede_guardar_giro().then(|| Some((a.archivo.clone()?, a.postura(), a.textos())))?
     })
     .flatten() else {
         return;
     };
-    let total = (propio + extra) % 360.0;
     // JPG: se apunta el giro, sin recomprimir. PNG y BMP no guardan orientación: se reescriben, sin pérdida.
     let hecho = if matches!(files::extension(&ruta).as_str(), "jpg" | "jpeg") {
-        acciones::guardar_orientacion(&ruta, files::orientacion(total)).is_ok()
+        acciones::guardar_orientacion(&ruta, files::orientacion(total, espejo)).is_ok()
     } else {
-        media::guardar_recorte(&ruta, &ruta, total, [0.0, 0.0, 1.0, 1.0]).is_ok()
+        media::guardar_recorte(&ruta, &ruta, total, espejo, [0.0, 0.0, 1.0, 1.0]).is_ok()
     };
     if hecho {
         con_estado(|e| {
@@ -983,17 +1232,16 @@ unsafe fn presentar(h: HWND) {
 }
 
 unsafe fn guardar_recorte(h: HWND) {
-    let Some((origen, zona, giro, t)) = con_estado(|e| {
+    let Some((origen, zona, (giro, espejo), t)) = con_estado(|e| {
         let a = &e.app;
-        let Contenido::Foto(f) = &a.contenido else { return None };
-        Some((a.archivo.clone()?, a.seleccion.filter(|_| a.recortando)?, (f.giro + a.giro) % 360.0, a.textos()))
+        Some((a.archivo.clone()?, a.seleccion.filter(|_| a.recortando)?, a.postura(), a.textos()))
     })
     .flatten() else {
         return;
     };
     // SAFETY: diálogo de la propia ventana, sin el estado prestado (atiende mensajes).
     let Some(destino) = (unsafe { preguntar_destino(h, &files::destino_recorte(&origen, t.recorte)) }) else { return };
-    let error = con_estado(|e| match media::guardar_recorte(&origen, &destino, giro, zona) {
+    let error = con_estado(|e| match media::guardar_recorte(&origen, &destino, giro, espejo, zona) {
         Ok(()) => {
             e.app.miniaturas.remove(&destino);
             e.app.abrir(&mut e.gfx, destino);
@@ -1007,6 +1255,66 @@ unsafe fn guardar_recorte(h: HWND) {
         // SAFETY: cuadro de diálogo de la propia ventana, sin el estado prestado.
         unsafe { MessageBoxW(Some(h), &HSTRING::from(m), w!("rustyviewer"), MB_OK | MB_ICONWARNING) };
     }
+    repintar(h);
+}
+
+unsafe fn guardar_como(h: HWND) {
+    let Some((origen, vista, fotos, t)) = con_estado(|e| {
+        let a = &e.app;
+        let fotos: Vec<PathBuf> = a.archivos.iter().filter(|p| !files::es_video(p) && files::extension(p) != "svg").cloned().collect();
+        Some((a.archivo.clone()?, a.postura(), fotos, a.textos()))
+    })
+    .flatten() else {
+        return;
+    };
+    // SAFETY: diálogo y aviso de la propia ventana, sin el estado prestado.
+    unsafe {
+        let Some(e) = exportar::preguntar(h, &origen, t.tamano_nuevo, t.toda_carpeta) else { return };
+        if e.carpeta {
+            if let Some(carpeta) = e.destino.parent() {
+                exportar::lote(h, fotos, carpeta.to_path_buf(), files::extension(&e.destino), e.tamano);
+            }
+            return;
+        }
+        if media::convertir(&origen, &e.destino, Some(vista), e.tamano).is_err() {
+            MessageBoxW(Some(h), &HSTRING::from(t.fallo), w!("rustyviewer"), MB_OK | MB_ICONWARNING);
+        }
+    }
+    con_estado(|e| {
+        e.app.miniaturas.clear();
+        e.app.releer();
+    });
+    repintar(h);
+}
+
+/// El cuadro que se ve de un video o una animación, como imagen.
+unsafe fn guardar_cuadro(h: HWND) {
+    let Some((ruta, ancho, alto, bgra, t)) = con_estado(|e| {
+        let a = &mut e.app;
+        let bmp = match &mut a.contenido {
+            Contenido::Video(v) => v.cuadro(&e.gfx),
+            Contenido::Foto(f) => f.cuadros.get(a.cuadro).map(|c| c.0.clone()),
+            _ => None,
+        }?;
+        // SAFETY: consulta a un bitmap propio.
+        let medidas = unsafe { bmp.GetPixelSize() };
+        let mut bgra = e.gfx.leer(&bmp, 0, 0, medidas.width, medidas.height)?;
+        // Lo transparente se guarda como se ve.
+        bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        Some((a.archivo.clone()?, medidas.width, medidas.height, bgra, a.textos()))
+    })
+    .flatten() else {
+        return;
+    };
+    let propuesto = files::destino_recorte(&ruta.with_extension("png"), t.cuadro);
+    // SAFETY: diálogo y aviso de la propia ventana, sin el estado prestado.
+    unsafe {
+        let Some(destino) = preguntar_destino(h, &propuesto) else { return };
+        if media::guardar_pixeles(&destino, ancho, alto, &bgra).is_err() {
+            MessageBoxW(Some(h), &HSTRING::from(t.fallo), w!("rustyviewer"), MB_OK | MB_ICONWARNING);
+        }
+    }
+    con_estado(|e| e.app.releer());
     repintar(h);
 }
 
@@ -1075,7 +1383,12 @@ unsafe fn eliminar(h: HWND) {
     unsafe {
         SHFileOperationW(&mut orden);
     }
-    con_estado(|e| e.app.tras_eliminar(&mut e.gfx, ruta));
+    con_estado(|e| {
+        if !ruta.exists() {
+            e.app.borrados.push(ruta.clone());
+        }
+        e.app.tras_eliminar(&mut e.gfx, ruta);
+    });
     repintar(h);
 }
 
@@ -1286,6 +1599,7 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     a.raton = (x, y);
                     a.movido = Instant::now();
                     a.arrastrar();
+                    a.mirar_color(&e.gfx);
                     repintar_interfaz(h, a);
                 });
                 return LRESULT(0);
@@ -1293,7 +1607,7 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_MOUSELEAVE | WM_NCMOUSEMOVE => {
                 con_estado(|e| {
                     if e.app.raton != (-1.0, -1.0) {
-                        e.app.raton = (-1.0, -1.0);
+                        (e.app.raton, e.app.color) = ((-1.0, -1.0), None);
                         repintar_interfaz(h, &e.app);
                     }
                 });
@@ -1322,8 +1636,13 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     if let Some(z) = e.app.zona_en(x, y) {
                         return e.app.pulsar(&mut e.gfx, z);
                     }
+                    if e.app.cuentagotas {
+                        e.app.mirar_color(&e.gfx);
+                        return e.app.color.map(|_| Accion::CopiarColor);
+                    }
                     let m = e.app.area_media;
-                    if x >= m.left && x < m.right && y >= m.top && y < m.bottom {
+                    let derecha = m.right + if e.app.comparar.is_some() { m.right - m.left } else { 0.0 };
+                    if x >= m.left && x < derecha && y >= m.top && y < m.bottom {
                         e.app.menu_proporcion = false;
                         if msg == WM_LBUTTONDBLCLK && !e.app.recortando {
                             return Some(Accion::Completa);
@@ -1428,7 +1747,7 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_ANIMACION => {
                 con_estado(|e| {
                     // El aviso de una animación que ya se cerró se ignora.
-                    if w.0 as isize != e.app.serie {
+                    if w.0 as isize != e.app.serie || e.app.pausada {
                         return;
                     }
                     let Contenido::Foto(f) = &mut e.app.contenido else { return };
@@ -1452,6 +1771,21 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                     repintar_interfaz(h, &e.app);
                 });
+                return LRESULT(0);
+            }
+            exportar::WM_LOTE => {
+                let titulo = con_estado(|e| {
+                    e.app.miniaturas.clear();
+                    e.app.releer();
+                    (e.app.textos(), e.app.archivo.as_deref().map(files::nombre))
+                });
+                if let Some((t, nombre)) = titulo {
+                    let titulo = nombre.map_or_else(|| "rustyviewer".into(), |n| format!("rustyviewer - {n}"));
+                    let _ = SetWindowTextW(h, &HSTRING::from(titulo));
+                    repintar(h);
+                    let aviso = format!("{}: {}\n{}: {}", t.convertidas, w.0, t.fallidas, l.0);
+                    MessageBoxW(Some(h), &HSTRING::from(aviso), w!("rustyviewer"), MB_OK | MB_ICONINFORMATION);
+                }
                 return LRESULT(0);
             }
             carga::WM_CARGADA => {
@@ -1627,14 +1961,29 @@ fn main() -> Result<()> {
             fecha: String::new(),
             completa: false,
             ampliar: files::marca("enlarge").is_some_and(|m| m.exists()),
+            orden: match files::marca("order").and_then(|m| std::fs::read_to_string(m).ok()).as_deref() {
+                Some("date") => files::Orden::Fecha,
+                Some("size") => files::Orden::Peso,
+                _ => files::Orden::Nombre,
+            },
+            borrados: Vec::new(),
+            toma: None,
             bienvenida: files::marca("welcomed").is_some_and(|m| !m.exists()),
             maximizada: false,
             zoom: 0.0,
             giro: 0.0,
+            espejo: false,
+            cuentagotas: false,
+            color: None,
+            comparar: None,
+            subtitulos: Vec::new(),
+            con_subtitulos: true,
+            atajos: false,
             despl: (0.0, 0.0),
             desde: None,
             cargador: carga::Cargador::nuevo(h),
             cuadro: 0,
+            pausada: false,
             toca: Instant::now(),
             volumen: recordado.0,
             silencio: recordado.1,

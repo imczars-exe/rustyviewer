@@ -42,6 +42,12 @@ const AJUSTES: char = '\u{E713}';
 const MARCADO: char = '\u{E73A}';
 const SIN_MARCAR: char = '\u{E739}';
 const ELIMINAR: char = '\u{E74D}';
+const TECLADO: char = '\u{E92E}';
+const VOLTEAR: char = '\u{E8AB}';
+const GOTA: char = '\u{EF3C}';
+const DOS: char = '\u{E89A}';
+const IMPRIMIR: char = '\u{E749}';
+const ORDEN: char = '\u{E8CB}';
 
 /// Órdenes del menú de clic derecho.
 #[derive(Clone, Copy)]
@@ -60,6 +66,14 @@ pub enum Opcion {
     Renombrar,
     GuardarGiro,
     Presentacion,
+    Imprimir,
+    Orden,
+    Atajos,
+    GuardarCuadro,
+    GuardarComo,
+    Voltear,
+    Cuentagotas,
+    Comparar,
 }
 
 #[derive(Clone)]
@@ -98,6 +112,10 @@ pub enum Zona {
     Tiempo,
     Abrir(PathBuf),
     Carpeta(Option<PathBuf>),
+    /// El rótulo de la comparación: pulsarlo la cierra.
+    Comparando,
+    /// El panel de atajos: un clic en cualquier sitio lo cierra.
+    CerrarAtajos,
     /// Fondo de un panel: se traga los clics.
     Nada,
 }
@@ -494,7 +512,7 @@ impl Lienzo<'_> {
                 let (cw, ch) = (tw / e, th / e);
                 let origen = rect((w - cw) / 2.0, (h - ch) / 2.0, (w + cw) / 2.0, (h + ch) / 2.0);
                 self.g.recortar(marco);
-                self.g.imagen(&bmp, marco, 0.0, Some(origen), false);
+                self.g.imagen(&bmp, marco, 0.0, false, Some(origen), false);
                 self.g.soltar_recorte();
                 let fondo = if actual { a.elegido } else if encima { a.hover } else { a.barra };
                 self.g.esquinas(marco, self.px(5.0), fondo);
@@ -570,11 +588,15 @@ impl Lienzo<'_> {
         y += self.px(36.0);
         let Some(ruta) = self.app.archivo.clone() else { return };
         let (w, h) = self.app.medidas();
+        let [camara, tomada, exposicion] = self.app.toma.get_or_insert_with(|| crate::acciones::toma(&ruta)).clone();
         let datos = [
             (t.nombre, nombre(&ruta)),
             (t.fecha, self.app.fecha.clone()),
             (t.medidas, if w > 0 { format!("{w} × {h}") } else { String::new() }),
             (t.peso, self.app.bytes.map(files::peso).unwrap_or_default()),
+            (t.tomada, tomada),
+            (t.camara, camara),
+            (t.exposicion, exposicion),
             (t.carpeta, ruta.parent().map(|p| p.display().to_string()).unwrap_or_default()),
         ];
         for (titulo, valor) in datos {
@@ -761,6 +783,17 @@ impl Lienzo<'_> {
             None,
             Some((GIRAR, t.girar, Opcion::Girar)),
         ];
+        if matches!(self.app.contenido, Contenido::Foto(_)) {
+            filas.push(Some((VOLTEAR, t.voltear, Opcion::Voltear)));
+            filas.push(Some((GOTA, t.cuentagotas, Opcion::Cuentagotas)));
+        }
+        if self.app.se_exporta() {
+            filas.push(Some((GUARDAR_GIRO, t.guardar_como, Opcion::GuardarComo)));
+        }
+        if self.app.archivos.len() > 1 {
+            filas.push(Some((DOS, t.comparar, Opcion::Comparar)));
+        }
+        filas.push(None);
         if fija {
             filas.push(Some((RECORTAR, t.recortar, Opcion::Recortar)));
             filas.push(Some((FOTO, t.fondo, Opcion::Fondo)));
@@ -771,18 +804,46 @@ impl Lienzo<'_> {
         if self.app.archivos.len() > 1 {
             filas.push(Some((PRESENTAR, t.presentacion, Opcion::Presentacion)));
         }
+        if self.app.hay_cuadro() {
+            filas.push(Some((FOTO, t.guardar_cuadro, Opcion::GuardarCuadro)));
+        }
+        filas.push(Some((IMPRIMIR, t.imprimir, Opcion::Imprimir)));
+        let orden = match self.app.orden {
+            files::Orden::Nombre => t.orden_nombre,
+            files::Orden::Fecha => t.orden_fecha,
+            files::Orden::Peso => t.orden_peso,
+        };
+        filas.push(Some((ORDEN, orden, Opcion::Orden)));
         filas.extend([None, Some((NOMBRE, t.renombrar, Opcion::Renombrar)), Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
         filas.extend([None, Some((if self.app.ampliar { MARCADO } else { SIN_MARCAR }, t.ampliar, Opcion::Ampliar))]);
+        filas.push(Some((TECLADO, t.atajos, Opcion::Atajos)));
         filas.push(Some((AJUSTES, t.predeterminado, Opcion::Predeterminado)));
         let (fila, raya, m) = (self.px(32.0), self.px(9.0), self.px(6.0));
-        let h: f32 = filas.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>() + m * 2.0;
-        let w = self.px(230.0);
-        let (x, mut y) = crate::acciones::colocar(punto, w, h, (ancho, alto));
-        let caja = rect(x, y, x + w, y + h);
+        let mide = |f: &[Option<(char, &str, Opcion)>]| f.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>();
+        // Si no cabe de alto, en dos columnas, cortando por una raya.
+        let corte = if mide(&filas) + m * 2.0 <= alto {
+            filas.len()
+        } else {
+            (0..filas.len())
+                .filter(|&i| filas[i].is_none())
+                .min_by_key(|&i| mide(&filas[..i]).max(mide(&filas[i + 1..])) as i32)
+                .unwrap_or(filas.len())
+        };
+        let h = mide(&filas[..corte]).max(mide(filas.get(corte + 1..).unwrap_or_default())) + m * 2.0;
+        let columna = self.px(230.0);
+        let w = if corte < filas.len() { columna * 2.0 } else { columna };
+        let (x0, mut y) = crate::acciones::colocar(punto, w, h, (ancho, alto));
+        let caja = rect(x0, y, x0 + w, y + h);
         self.panel(caja, self.px(12.0));
         self.zona(caja, Zona::Nada);
         y += m;
-        for f in filas {
+        let (arriba, mut x) = (y, x0);
+        for (i, f) in filas.into_iter().enumerate() {
+            if i == corte {
+                (x, y) = (x0 + columna, arriba);
+                continue;
+            }
+            let w = columna;
             let Some((ch, nombre, opcion)) = f else {
                 let medio = y + (raya / 2.0).floor();
                 self.g.caja(rect(x + m, medio, x + w - m, medio + 1.0), 0.0, a.borde);
@@ -809,7 +870,14 @@ impl Lienzo<'_> {
         };
         let Some(bmp) = bmp else { return };
         let (w, h) = self.app.medidas();
-        let giro = (giro_propio + self.app.giro) % 360.0;
+        // Comparando, la foto abierta va a la izquierda y la otra a la derecha, con el mismo zoom.
+        let mitad = self.app.comparar.is_some();
+        let area = if mitad { rect(area.left, area.top, ((area.left + area.right) / 2.0).floor(), area.bottom) } else { area };
+        self.app.area_media = area;
+        let (giro, espejo) = {
+            let _ = giro_propio;
+            self.app.postura()
+        };
         let tumbada = (giro / 90.0).round() as i32 % 2 != 0;
         let (vw, vh) = if tumbada { (h, w) } else { (w, h) };
         let (aw, ah) = (area.right - area.left, area.bottom - area.top);
@@ -826,12 +894,85 @@ impl Lienzo<'_> {
         let (dw, dh) = (w as f32 * e, h as f32 * e);
         let (cx, cy) = ((area.left + area.right) / 2.0 + despl.0, (area.top + area.bottom) / 2.0 + despl.1);
         self.g.recortar(area);
-        self.g.imagen(&bmp, rect(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0), giro, None, self.app.desde.is_some());
+        self.g.imagen(&bmp, rect(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0), giro, espejo, None, self.app.desde.is_some());
         let (mw, mh) = if tumbada { (dh, dw) } else { (dw, dh) };
         self.app.vista = rect(cx - mw / 2.0, cy - mh / 2.0, cx + mw / 2.0, cy + mh / 2.0);
         self.g.soltar_recorte();
         // Fuera del recorte de dibujo: los tiradores asoman un poco.
         self.seleccion();
+        self.subtitulo(area);
+        if mitad {
+            self.segunda(area, zoom, despl);
+        }
+        if let Some([r, g, b]) = self.app.color {
+            let (x, y) = self.app.raton;
+            let muestra = rect(x + self.px(14.0), y + self.px(14.0), x + self.px(38.0), y + self.px(38.0));
+            self.g.caja(muestra, self.px(6.0), [r, g, b].map(|c| c as f32 / 255.0));
+            self.g.contorno(muestra, self.px(6.0), [1.0; 3], 1.0);
+            self.etiqueta(&format!("#{r:02X}{g:02X}{b:02X}"), x + self.px(82.0), y + self.px(26.0));
+        }
+    }
+}
+
+impl Lienzo<'_> {
+    /// Todas las teclas, en dos columnas y en el centro.
+    fn atajos(&mut self, ancho: f32, alto: f32) {
+        let a = self.app.aspecto.clone();
+        let t = self.app.textos();
+        let todas = t.lista_atajos;
+        let mitad = todas.len().div_ceil(2);
+        let (fila, columna, margen) = (self.px(24.0), self.px(300.0).min(ancho / 2.0), self.px(16.0));
+        let (w, h) = (columna * 2.0, fila * mitad as f32 + self.px(44.0) + margen * 2.0);
+        let (x0, y0) = (((ancho - w) / 2.0).floor(), ((alto - h) / 2.0).max(0.0).floor());
+        self.zona(rect(0.0, 0.0, ancho, alto), Zona::CerrarAtajos);
+        self.panel(rect(x0, y0, x0 + w, y0 + h), self.px(14.0));
+        self.texto(t.atajos, 16.0, rect(x0 + margen, y0 + margen, x0 + w - margen, y0 + margen + fila), a.texto, Alinear::Izquierda);
+        for (i, (teclas, hace)) in todas.iter().enumerate() {
+            let x = x0 + margen + columna * (i / mitad) as f32;
+            let y = y0 + margen + self.px(44.0) + fila * (i % mitad) as f32;
+            self.texto(teclas, 12.0, rect(x, y, x + self.px(118.0), y + fila), a.tenue, Alinear::Izquierda);
+            self.texto(hace, 12.0, rect(x + self.px(122.0), y, x + columna - margen, y + fila), a.texto, Alinear::Izquierda);
+        }
+    }
+
+    /// Lo que dice el video en este momento, abajo y centrado.
+    fn subtitulo(&mut self, area: D2D_RECT_F) {
+        let Contenido::Video(v) = &self.app.contenido else { return };
+        if !self.app.con_subtitulos || self.app.subtitulos.is_empty() {
+            return;
+        }
+        // SAFETY: consulta al motor de video.
+        let t = unsafe { v.motor.GetCurrentTime() };
+        let Some(dice) = self.app.subtitulos.iter().find(|s| t >= s.0 && t < s.1).map(|s| s.2.clone()) else { return };
+        let lineas: Vec<&str> = dice.lines().collect();
+        let mut y = area.bottom - self.px(28.0) - self.px(26.0) * (lineas.len() as f32 - 1.0);
+        for linea in lineas {
+            self.etiqueta(linea, (area.left + area.right) / 2.0, y);
+            y += self.px(26.0);
+        }
+    }
+
+    /// La foto con la que se compara, en la mitad derecha, y el nombre de cada una.
+    fn segunda(&mut self, izq: D2D_RECT_F, zoom: f32, despl: (f32, f32)) {
+        let Some((ruta, foto)) = &self.app.comparar else { return };
+        let Some(bmp) = foto.cuadros.first().map(|c| c.0.clone()) else { return };
+        let (w, h, giro, espejo, suyo) = (foto.ancho as f32, foto.alto as f32, foto.giro, foto.espejo, nombre(ruta));
+        let area = rect(izq.right, izq.top, izq.right * 2.0 - izq.left, izq.bottom);
+        let (vw, vh) = if (giro / 90.0).round() as i32 % 2 != 0 { (h, w) } else { (w, h) };
+        let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+        let e = files::encaje((vw, vh), (aw, ah), false) * 2f32.powf(zoom);
+        let despl = files::limitar(despl, (vw * e, vh * e), (aw, ah));
+        let (cx, cy) = ((area.left + area.right) / 2.0 + despl.0, (area.top + area.bottom) / 2.0 + despl.1);
+        self.g.recortar(area);
+        self.g.imagen(&bmp, rect(cx - w * e / 2.0, cy - h * e / 2.0, cx + w * e / 2.0, cy + h * e / 2.0), giro, espejo, None, self.app.desde.is_some());
+        self.g.soltar_recorte();
+        self.g.caja(rect(izq.right, izq.top, izq.right + 1.0, izq.bottom), 0.0, self.app.aspecto.borde);
+        let mio = self.app.archivo.as_deref().map(nombre).unwrap_or_default();
+        let y = izq.bottom - self.px(18.0);
+        for (s, cx) in [(mio, (izq.left + izq.right) / 2.0), (suyo, (area.left + area.right) / 2.0)] {
+            self.etiqueta(&s, cx, y);
+            self.zona(rect(cx - self.px(80.0), y - self.px(14.0), cx + self.px(80.0), y + self.px(14.0)), Zona::Comparando);
+        }
     }
 }
 
@@ -936,5 +1077,8 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
     l.renombrando();
     l.menu_contextual(ancho, alto);
     l.pista(ancho, alto);
+    if l.app.atajos {
+        l.atajos(ancho, alto);
+    }
     l.g.terminar();
 }

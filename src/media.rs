@@ -35,8 +35,9 @@ pub struct Foto {
     pub cuadros: Vec<(ID2D1Bitmap1, u32)>,
     pub ancho: u32,
     pub alto: u32,
-    /// Giro que indica la cámara (EXIF).
+    /// Giro y volteo que indica la cámara (EXIF).
     pub giro: f32,
+    pub espejo: bool,
     animacion: Option<Animacion>,
 }
 
@@ -269,6 +270,7 @@ pub struct Fija {
     pub ancho: u32,
     pub alto: u32,
     pub giro: f32,
+    pub espejo: bool,
     /// BGRA premultiplicado.
     pub bgra: Vec<u8>,
 }
@@ -283,6 +285,11 @@ pub enum Decodificada {
 
 /// Ancho y alto, leyendo solo la cabecera.
 pub fn medidas(ruta: &Path) -> Option<(u32, u32)> {
+    if files::extension(ruta) == "psd" {
+        let mut cabecera = [0; 26];
+        std::io::Read::read_exact(&mut std::fs::File::open(ruta).ok()?, &mut cabecera).ok()?;
+        return crate::extras::medidas_psd(&cabecera);
+    }
     if es_jxl(ruta) {
         return jxl_medidas(ruta);
     }
@@ -297,10 +304,26 @@ pub fn medidas(ruta: &Path) -> Option<(u32, u32)> {
 }
 
 /// Decodifica sin tocar el dibujo, para hacerlo en otro hilo.
+/// Lo que se decodifica sin Windows: JPEG XL y PSD. `None` si es de otro formato.
+fn propio(ruta: &Path) -> Option<Result<(u32, u32, Vec<u8>)>> {
+    let hecho = if es_jxl(ruta) {
+        jxl(ruta)
+    } else if files::extension(ruta) == "psd" {
+        std::fs::read(ruta).ok().and_then(|d| crate::extras::psd(&d))
+    } else {
+        return None;
+    };
+    Some(hecho.ok_or_else(Error::empty))
+}
+
 pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
-    if es_jxl(ruta) {
-        let (ancho, alto, bgra) = jxl(ruta).ok_or_else(Error::empty)?;
-        return Ok(Decodificada::Fija(Fija { ancho, alto, giro: 0.0, bgra }));
+    // El SVG lo dibuja Direct2D, que solo se puede usar en el hilo de la ventana.
+    if files::extension(ruta) == "svg" {
+        return Ok(Decodificada::Otra);
+    }
+    if let Some(hecho) = propio(ruta) {
+        let (ancho, alto, bgra) = hecho?;
+        return Ok(Decodificada::Fija(Fija { ancho, alto, giro: 0.0, espejo: false, bgra }));
     }
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
@@ -314,7 +337,15 @@ pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
             return Ok(Decodificada::Otra);
         }
         let cuadro = principal(&dec)?;
-        let giro = giro(&cuadro);
+        let (giro, espejo) = postura(&cuadro);
+        // Un RAW trae dentro la foto ya revelada por la cámara: sale al momento, revelarlo tarda segundos.
+        if files::RAW.contains(&files::extension(ruta).as_str())
+            && let Ok(previa) = dec.GetPreview()
+            && let Ok((ancho, alto, bgra)) = pixeles(&wic, &previa, LADO)
+            && ancho.max(alto) >= 1600
+        {
+            return Ok(Decodificada::Fija(Fija { ancho, alto, giro, espejo, bgra }));
+        }
         // Con PNG, JPEG progresivo y WebP Windows tarda bastante más; si el otro no puede, se usa el de Windows.
         let rapido = if formato == GUID_ContainerFormatPng {
             png(ruta)
@@ -329,20 +360,34 @@ pub fn decodificar(ruta: &Path) -> Result<Decodificada> {
             Some(r) => r,
             None => pixeles(&wic, &cuadro.cast()?, LADO)?,
         };
-        Ok(Decodificada::Fija(Fija { ancho, alto, giro, bgra }))
+        Ok(Decodificada::Fija(Fija { ancho, alto, giro, espejo, bgra }))
     }
 }
 
-/// El giro que apuntó la cámara (EXIF).
-unsafe fn giro(cuadro: &IWICBitmapFrameDecode) -> f32 {
+/// El giro y volteo que apuntó la cámara (EXIF).
+unsafe fn postura(cuadro: &IWICBitmapFrameDecode) -> (f32, bool) {
     // SAFETY: consulta a un cuadro propio.
     let orientacion = unsafe { cuadro.GetMetadataQueryReader().ok().and_then(|m| numero(&m, w!("System.Photo.Orientation"))) };
-    match orientacion {
-        Some(3) => 180.0,
-        Some(6) => 90.0,
-        Some(8) => 270.0,
-        _ => 0.0,
+    files::de_orientacion(orientacion.unwrap_or(1))
+}
+
+/// La imagen girada y volteada como se ve.
+unsafe fn girada(wic: &IWICImagingFactory, mut imagen: IWICBitmapSource, giro: f32, espejo: bool) -> Result<IWICBitmapSource> {
+    let vueltas = (giro / 90.0).round() as usize % 4;
+    let pasos = [
+        (vueltas != 0).then(|| [WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270][vueltas - 1]),
+        espejo.then_some(WICBitmapTransformFlipHorizontal),
+    ];
+    // SAFETY: cada paso lee del anterior, ya entero en memoria.
+    unsafe {
+        for paso in pasos.into_iter().flatten() {
+            let entera: IWICBitmapSource = wic.CreateBitmapFromSource(&imagen, WICBitmapCacheOnLoad)?.cast()?;
+            let g = wic.CreateBitmapFlipRotator()?;
+            g.Initialize(&entera, paso)?;
+            imagen = g.cast()?;
+        }
     }
+    Ok(imagen)
 }
 
 /// PNG con `zune-png`. `None` si no puede (roto, o más grande que `LADO`).
@@ -544,11 +589,14 @@ fn premultiplicar(puntos: &mut [u8], cambiar: bool) {
 }
 
 pub fn subir(gfx: &Gfx, f: &Fija) -> Result<Foto> {
-    Ok(Foto { cuadros: vec![(gfx.bitmap(f.ancho, f.alto, &f.bgra)?, 0)], ancho: f.ancho, alto: f.alto, giro: f.giro, animacion: None })
+    Ok(Foto { cuadros: vec![(gfx.bitmap(f.ancho, f.alto, &f.bgra)?, 0)], ancho: f.ancho, alto: f.alto, giro: f.giro, espejo: f.espejo, animacion: None })
 }
 
 /// Las animadas; una fija que llegue aquí también se abre.
 pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
+    if files::extension(ruta) == "svg" {
+        return svg(gfx, ruta);
+    }
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
     unsafe {
@@ -563,30 +611,61 @@ pub fn foto(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
         if let Ok(f) = animada(gfx, &wic, ruta, &formato, cuantos, &cuadro) {
             return Ok(f);
         }
-        let giro = giro(&cuadro);
+        let (giro, espejo) = postura(&cuadro);
         let (ancho, alto, bgra) = pixeles(&wic, &cuadro.cast()?, gfx.lado_maximo())?;
-        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro, animacion: None })
+        Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, 0)], ancho, alto, giro, espejo, animacion: None })
     }
 }
 
-/// Los píxeles de una foto, con el giro con el que se ve, para el portapapeles.
-pub fn pixeles_girados(ruta: &Path, giro: f32) -> Result<(u32, u32, Vec<u8>)> {
+/// Los píxeles de una foto, como se ve, para el portapapeles.
+pub fn pixeles_girados(ruta: &Path, giro: f32, espejo: bool) -> Result<(u32, u32, Vec<u8>)> {
     let wic = fabrica()?;
     // SAFETY: decodificación con objetos locales.
     unsafe {
-        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-        let cuadro = principal(&dec)?;
-        let giro = match (giro / 90.0).round() as i32 % 4 {
-            1 => WICBitmapTransformRotate90,
-            2 => WICBitmapTransformRotate180,
-            3 => WICBitmapTransformRotate270,
-            _ => WICBitmapTransformRotate0,
+        let imagen: IWICBitmapSource = match propio(ruta) {
+            Some(hecho) => {
+                let (w, h, p) = hecho?;
+                wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &p)?.cast()?
+            }
+            None => principal(&wic.CreateDecoderFromFilename(&HSTRING::from(ruta), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?)?.cast()?,
         };
-        // El giro lee fuera de orden: se decodifica entera primero.
-        let entera = wic.CreateBitmapFromSource(&cuadro, WICBitmapCacheOnLoad)?;
-        let girada = wic.CreateBitmapFlipRotator()?;
-        girada.Initialize(&entera, giro)?;
-        pixeles(&wic, &girada.cast()?, u32::MAX)
+        let imagen = girada(&wic, imagen, giro, espejo)?;
+        pixeles(&wic, &imagen, u32::MAX)
+    }
+}
+
+/// Un SVG dibujado por Direct2D a buen tamaño.
+// shortcut: Direct2D no dibuja el texto ni las hojas de estilo de un SVG.
+fn svg(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
+    let datos = std::fs::read(ruta).map_err(|_| Error::empty())?;
+    let (w, h) = crate::extras::medidas_svg(&String::from_utf8_lossy(&datos)).unwrap_or((512.0, 512.0));
+    // Los iconos se ven nítidos al acercar; los dibujos grandes no piden de más.
+    let e = (2048.0 / w.max(h)).max(1.0).min(4096.0 / w.max(h));
+    let (ancho, alto) = (((w * e) as u32).max(1), ((h * e) as u32).max(1));
+    // SAFETY: fuera de un cuadro de la ventana; el destino anterior se restaura.
+    unsafe {
+        let ctx: ID2D1DeviceContext5 = gfx.ctx.cast()?;
+        let flujo = SHCreateMemStream(Some(&datos)).ok_or_else(Error::empty)?;
+        let documento = ctx.CreateSvgDocument(&flujo, D2D_SIZE_F { width: w, height: h })?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: ancho, height: alto }, None, 0, &props)?;
+        let antes = ctx.GetTarget().ok();
+        ctx.SetTarget(&bmp);
+        ctx.BeginDraw();
+        ctx.Clear(None);
+        ctx.SetTransform(&windows_numerics::Matrix3x2 { m11: e, m12: 0.0, m21: 0.0, m22: e, m31: 0.0, m32: 0.0 });
+        ctx.DrawSvgDocument(&documento);
+        ctx.SetTransform(&windows_numerics::Matrix3x2::identity());
+        let hecho = ctx.EndDraw(None, None);
+        ctx.SetTarget(antes.as_ref());
+        hecho?;
+        Ok(Foto { cuadros: vec![(bmp, 0)], ancho, alto, giro: 0.0, espejo: false, animacion: None })
     }
 }
 
@@ -607,16 +686,16 @@ unsafe fn animada(gfx: &Gfx, wic: &IWICImagingFactory, ruta: &Path, formato: &GU
         return Err(Error::empty());
     };
     let (ancho, alto, bgra, ms) = animacion.siguiente(gfx.lado_maximo())?;
-    Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, ms)], ancho, alto, giro: 0.0, animacion: Some(animacion) })
+    Ok(Foto { cuadros: vec![(gfx.bitmap(ancho, alto, &bgra)?, ms)], ancho, alto, giro: 0.0, espejo: false, animacion: Some(animacion) })
 }
 
 /// Guarda en `destino` el trozo `zona` de `origen` (en fracciones de la imagen ya girada).
 /// Si `destino` existe (puede ser el propio original), solo se sustituye cuando la copia está entera.
-pub fn guardar_recorte(origen: &Path, destino: &Path, giro: f32, zona: [f32; 4]) -> std::io::Result<()> {
+pub fn guardar_recorte(origen: &Path, destino: &Path, giro: f32, espejo: bool, zona: [f32; 4]) -> std::io::Result<()> {
     let mut aparte = destino.as_os_str().to_owned();
     aparte.push(".tmp");
     let aparte = PathBuf::from(aparte);
-    let hecho = escribir_recorte(origen, &aparte, &files::extension(destino), giro, zona)
+    let hecho = escribir_recorte(origen, &aparte, &files::extension(destino), giro, espejo, zona)
         .map_err(std::io::Error::other)
         .and_then(|()| std::fs::rename(&aparte, destino));
     if hecho.is_err() {
@@ -626,26 +705,29 @@ pub fn guardar_recorte(origen: &Path, destino: &Path, giro: f32, zona: [f32; 4])
 }
 
 // shortcut: la copia no lleva los metadatos (EXIF, perfil de color) y el JPG usa la calidad de Windows.
-fn escribir_recorte(origen: &Path, destino: &Path, ext: &str, giro: f32, zona: [f32; 4]) -> Result<()> {
+fn escribir_recorte(origen: &Path, destino: &Path, ext: &str, giro: f32, espejo: bool, zona: [f32; 4]) -> Result<()> {
     let wic = fabrica()?;
     // SAFETY: decodificación y codificación con objetos locales.
     unsafe {
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(origen), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         // Entera en memoria: girar leyendo del archivo es lentísimo.
-        let mut imagen: IWICBitmapSource = wic.CreateBitmapFromSource(&principal(&dec)?, WICBitmapCacheOnLoad)?.cast()?;
-        let vueltas = (giro / 90.0).round() as i32 % 4;
-        if vueltas != 0 {
-            let girador = wic.CreateBitmapFlipRotator()?;
-            let cuanto = [WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270];
-            girador.Initialize(&imagen, cuanto[vueltas as usize - 1])?;
-            imagen = girador.cast()?;
-        }
+        let entera: IWICBitmapSource = wic.CreateBitmapFromSource(&principal(&dec)?, WICBitmapCacheOnLoad)?.cast()?;
+        let imagen = girada(&wic, entera, giro, espejo)?;
         let (mut ancho, mut alto) = (0, 0);
         imagen.GetSize(&mut ancho, &mut alto)?;
         let (x, y, w, h) = files::en_pixeles(zona, ancho, alto);
         let trozo = wic.CreateBitmapClipper()?;
         trozo.Initialize(&imagen, &WICRect { X: x as i32, Y: y as i32, Width: w as i32, Height: h as i32 })?;
 
+        escribir(&wic, &trozo.cast()?, destino, ext)
+    }
+}
+
+unsafe fn escribir(wic: &IWICImagingFactory, imagen: &IWICBitmapSource, destino: &Path, ext: &str) -> Result<()> {
+    // SAFETY: codificación con objetos locales.
+    unsafe {
+        let (mut w, mut h) = (0, 0);
+        imagen.GetSize(&mut w, &mut h)?;
         let (contenedor, mut pixel) = match ext {
             "jpg" | "jpeg" => (GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR),
             "bmp" => (GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR),
@@ -663,10 +745,100 @@ fn escribir_recorte(origen: &Path, destino: &Path, ext: &str, giro: f32, zona: [
         cuadro.SetSize(w, h)?;
         cuadro.SetPixelFormat(&mut pixel)?;
         let conv = wic.CreateFormatConverter()?;
-        conv.Initialize(&trozo, &pixel, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        conv.Initialize(imagen, &pixel, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         cuadro.WriteSource(&conv, std::ptr::null())?;
         cuadro.Commit()?;
         codificador.Commit()
+    }
+}
+
+/// Guarda `origen` en el formato de `destino`, con la postura que se ve (`None`: la de la cámara)
+/// y el tamaño elegido. No deja nada a medias.
+pub fn convertir(origen: &Path, destino: &Path, vista: Option<(f32, bool)>, tamano: u32) -> std::io::Result<()> {
+    let mut aparte = destino.as_os_str().to_owned();
+    aparte.push(".tmp");
+    let aparte = PathBuf::from(aparte);
+    let hecho = escribir_convertida(origen, &aparte, &files::extension(destino), vista, tamano).and_then(|()| std::fs::rename(&aparte, destino));
+    if hecho.is_err() {
+        let _ = std::fs::remove_file(&aparte);
+    }
+    hecho
+}
+
+fn escribir_convertida(origen: &Path, destino: &Path, ext: &str, vista: Option<(f32, bool)>, tamano: u32) -> std::io::Result<()> {
+    use std::io::Error as E;
+    let wic = fabrica().map_err(E::other)?;
+    // SAFETY: decodificación y codificación con objetos locales.
+    unsafe {
+        let (imagen, camara): (IWICBitmapSource, _) = if let Some(hecho) = propio(origen) {
+            let (w, h, p) = hecho.map_err(E::other)?;
+            let m = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &p).map_err(E::other)?;
+            (m.cast().map_err(E::other)?, (0.0, false))
+        } else {
+            let dec = wic.CreateDecoderFromFilename(&HSTRING::from(origen), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).map_err(E::other)?;
+            let cuadro = principal(&dec).map_err(E::other)?;
+            let camara = postura(&cuadro);
+            let entera = wic.CreateBitmapFromSource(&cuadro, WICBitmapCacheOnLoad).map_err(E::other)?;
+            (entera.cast().map_err(E::other)?, camara)
+        };
+        let (giro, espejo) = vista.unwrap_or(camara);
+        let mut imagen = girada(&wic, imagen, giro, espejo).map_err(E::other)?;
+        let (mut w, mut h) = (0, 0);
+        imagen.GetSize(&mut w, &mut h).map_err(E::other)?;
+        let (nw, nh) = crate::exportar::medidas_destino(w, h, tamano);
+        if (nw, nh) != (w, h) {
+            let escala = wic.CreateBitmapScaler().map_err(E::other)?;
+            escala.Initialize(&imagen, nw, nh, WICBitmapInterpolationModeFant).map_err(E::other)?;
+            imagen = escala.cast().map_err(E::other)?;
+        }
+        if ext == "webp" {
+            std::fs::write(destino, webp_escrito(&wic, &imagen).ok_or_else(|| E::other("webp"))?)
+        } else {
+            escribir(&wic, &imagen, destino, ext).map_err(E::other)
+        }
+    }
+}
+
+/// Windows no escribe WebP: lo hace `libwebp`, que ya viene para leerlo.
+unsafe fn webp_escrito(wic: &IWICImagingFactory, imagen: &IWICBitmapSource) -> Option<Vec<u8>> {
+    // SAFETY: el búfer mide ancho × alto × 4 y la salida de libwebp se libera tras copiarla.
+    unsafe {
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(imagen, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let (mut w, mut h) = (0, 0);
+        conv.GetSize(&mut w, &mut h).ok()?;
+        // El formato no admite más.
+        if w.max(h) > 16383 {
+            return None;
+        }
+        let mut puntos = vec![0u8; w as usize * h as usize * 4];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut puntos).ok()?;
+        let mut salida = std::ptr::null_mut();
+        let n = libwebp_sys::WebPEncodeBGRA(puntos.as_ptr(), w as i32, h as i32, (w * 4) as i32, 90.0, &mut salida);
+        if n == 0 {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(salida, n).to_vec();
+        libwebp_sys::WebPFree(salida.cast());
+        Some(v)
+    }
+}
+
+/// La imagen de una foto para verla al lado de otra, sin pasar por el hilo que adelanta.
+pub fn cargar_ya(gfx: &Gfx, ruta: &Path) -> Result<Foto> {
+    match decodificar(ruta)? {
+        Decodificada::Fija(f) => subir(gfx, &f),
+        _ => foto(gfx, ruta),
+    }
+}
+
+/// Guarda píxeles BGRA opacos (un cuadro de video o de una animación).
+pub fn guardar_pixeles(destino: &Path, ancho: u32, alto: u32, bgra: &[u8]) -> Result<()> {
+    let wic = fabrica()?;
+    // SAFETY: el bitmap copia los píxeles, que miden ancho × alto × 4.
+    unsafe {
+        let imagen = wic.CreateBitmapFromMemory(ancho, alto, &GUID_WICPixelFormat32bppPBGRA, ancho * 4, bgra)?;
+        escribir(&wic, &imagen.cast()?, destino, &files::extension(destino))
     }
 }
 
@@ -719,7 +891,7 @@ unsafe fn gif(gfx: &Gfx, wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, cuan
                 lienzo = p;
             }
         }
-        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0, animacion: None })
+        Ok(Foto { cuadros, ancho: ancho as u32, alto: alto as u32, giro: 0.0, espejo: false, animacion: None })
     }
 }
 
@@ -794,6 +966,15 @@ impl Video {
             let _ = self.motor.GetNativeVideoSize(Some(&mut w), Some(&mut h));
         }
         (w, h)
+    }
+
+    /// Para y avanza o retrocede un cuadro.
+    pub fn paso(&self, adelante: bool) {
+        // SAFETY: órdenes al motor.
+        unsafe {
+            let _ = self.motor.Pause();
+            let _ = self.motor.FrameStep(adelante);
+        }
     }
 
     pub fn hay_cuadro_nuevo(&mut self) -> bool {
@@ -1080,13 +1261,13 @@ mod tests {
             bmp[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
         std::fs::write(&ruta, &bmp).unwrap();
-        super::guardar_recorte(&ruta, &ruta, 0.0, [0.0, 0.0, 0.5, 0.5]).unwrap();
+        super::guardar_recorte(&ruta, &ruta, 0.0, false, [0.0, 0.0, 0.5, 0.5]).unwrap();
         let nuevo = std::fs::read(&ruta).unwrap();
         assert_eq!(nuevo[18..26], [2, 0, 0, 0, 2, 0, 0, 0]);
         // Un origen ilegible no toca el destino.
         let roto = ruta.with_extension("roto");
         std::fs::write(&roto, b"nada").unwrap();
-        assert!(super::guardar_recorte(&roto, &ruta, 0.0, [0.0, 0.0, 1.0, 1.0]).is_err());
+        assert!(super::guardar_recorte(&roto, &ruta, 0.0, false, [0.0, 0.0, 1.0, 1.0]).is_err());
         assert_eq!(std::fs::read(&ruta).unwrap(), nuevo);
         _ = (std::fs::remove_file(&ruta), std::fs::remove_file(&roto));
     }
@@ -1142,5 +1323,25 @@ mod tests {
     fn un_cuadro_fuera_del_lienzo_no_se_sale() {
         assert_eq!(super::recorte(100, 2, 4), (4, 0));
         assert_eq!(super::recorte(3, 2, 4), (3, 1));
+    }
+
+    #[test]
+    fn convertir_cambia_formato_tamano_y_postura() {
+        // SAFETY: WIC necesita COM en este hilo.
+        unsafe { _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let dir = std::env::temp_dir().join("rustyviewer-convertir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let origen = dir.join("o.png");
+        super::guardar_pixeles(&origen, 8, 4, &[200u8; 8 * 4 * 4]).unwrap();
+        for ext in ["jpg", "png", "webp", "bmp", "tif"] {
+            let destino = dir.join(format!("d.{ext}"));
+            // Reducida a la mitad y tumbada.
+            super::convertir(&origen, &destino, Some((90.0, true)), 2).unwrap();
+            let (w, h, _) = super::pixeles_girados(&destino, 0.0, false).unwrap();
+            assert_eq!((ext, w, h), (ext, 2, 4));
+        }
+        assert!(super::convertir(&dir.join("no.png"), &dir.join("x.jpg"), None, 0).is_err());
+        assert!(!dir.join("x.jpg").exists() && !dir.join("x.jpg.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -250,13 +250,15 @@ impl Gfx {
 
     /// Pinta `bmp` en `destino`, girado `giro` grados alrededor del centro de `destino`.
     /// `rapido`: mientras se anima sin tarjeta gráfica, el filtro bueno tarda demasiado.
-    pub fn imagen(&self, bmp: &ID2D1Bitmap1, destino: D2D_RECT_F, giro: f32, origen: Option<D2D_RECT_F>, rapido: bool) {
+    pub fn imagen(&self, bmp: &ID2D1Bitmap1, destino: D2D_RECT_F, giro: f32, espejo: bool, origen: Option<D2D_RECT_F>, rapido: bool) {
         let filtro = if rapido && !self.grafica { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
         let centro = windows_numerics::Vector2 { x: (destino.left + destino.right) / 2.0, y: (destino.top + destino.bottom) / 2.0 };
         // SAFETY: dibujo entre `empezar` y `terminar`; la transformación se restaura.
         unsafe {
-            if giro != 0.0 {
-                self.ctx.SetTransform(&Matrix3x2::rotation_around(giro, centro));
+            if giro != 0.0 || espejo {
+                // Primero gira y después voltea.
+                let volteo = if espejo { Matrix3x2 { m11: -1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: 2.0 * centro.x, m32: 0.0 } } else { Matrix3x2::identity() };
+                self.ctx.SetTransform(&(Matrix3x2::rotation_around(giro, centro) * volteo));
             }
             self.ctx.DrawBitmap(bmp, Some(&destino), 1.0, filtro, origen.as_ref().map(|o| o as *const _), None);
             self.ctx.SetTransform(&Matrix3x2::identity());
@@ -274,6 +276,31 @@ impl Gfx {
         // SAFETY: el búfer tiene al menos ancho × alto × 4 bytes (comprobado arriba).
         unsafe {
             self.ctx.CreateBitmap(D2D_SIZE_U { width: ancho, height: alto }, Some(bgra.as_ptr().cast()), ancho * 4, &props)
+        }
+    }
+
+    /// Los píxeles BGRA de un trozo de una imagen ya subida: para el cuentagotas y guardar un cuadro.
+    pub fn leer(&self, bmp: &ID2D1Bitmap1, x: u32, y: u32, ancho: u32, alto: u32) -> Option<Vec<u8>> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            // SAFETY: consulta a un bitmap propio.
+            pixelFormat: unsafe { bmp.GetPixelFormat() },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        // SAFETY: la copia mide lo pedido y cada fila se lee dentro de su paso.
+        unsafe {
+            let copia = self.ctx.CreateBitmap(D2D_SIZE_U { width: ancho, height: alto }, None, 0, &props).ok()?;
+            let zona = D2D_RECT_U { left: x, top: y, right: x + ancho, bottom: y + alto };
+            copia.CopyFromBitmap(None, bmp, Some(&zona)).ok()?;
+            let mapa = copia.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            let mut v = Vec::with_capacity(ancho as usize * alto as usize * 4);
+            for fila in 0..alto as usize {
+                v.extend_from_slice(std::slice::from_raw_parts(mapa.bits.add(fila * mapa.pitch as usize), ancho as usize * 4));
+            }
+            let _ = copia.Unmap();
+            Some(v)
         }
     }
 

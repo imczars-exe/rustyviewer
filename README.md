@@ -40,11 +40,16 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 
 ## Features
 
-- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, MP4, MKV, MOV, AVI and WebM.
+- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW), MP4, MKV, MOV, AVI and WebM.
+- RAW files need Microsoft's free Raw Image Extension and show the preview the camera stored in them. SVG is drawn without text or style sheets; PSD shows the flattened image.
 - Plays animated GIF, WebP and AVIF. WebP and AVIF need Microsoft's free WebP, HEIF and AV1 extensions; AVIF is shown without transparency.
 - Folder list with thumbnails, clickable path and back/forward like File Explorer.
 - Esc closes the app, or only the open file when the folder list is showing; in crop mode or fullscreen it leaves that first.
-- Delete key moves the file to the Recycle Bin; info panel (I) with path, date and size.
+- Delete key moves the file to the Recycle Bin; info panel (I) with path, date, size and the camera's EXIF data; undo a delete with Ctrl+Z.
+- Save as (Ctrl+Shift+S): convert to JPG, PNG, WebP, BMP or TIFF, resize, and do the whole folder at once.
+- Compare two photos side by side with synced zoom (D), pick a color (P), flip (H / V).
+- Paste an image or a copied file (Ctrl+V), print (Ctrl+P), sort the folder by name, date or size (O).
+- Step through video and GIF frame by frame (`,` and `.`), save a frame as an image, and show `.srt` / `.vtt` subtitles (T).
 - Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
 - Rename (F2), copy (Ctrl+C) and save a rotation (Ctrl+S).
 - `rustyviewer --uninstall` removes its registry entries and its data folder (`%APPDATA%\rustyviewer`).
@@ -70,6 +75,8 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 | <kbd>Page Up</kbd> &nbsp;/&nbsp; <kbd>Page Down</kbd> | Previous / next file |
 | <kbd>Tab</kbd> | Show / hide the folder list and panels |
 | <kbd>F5</kbd> | Slideshow |
+| <kbd>O</kbd> | Sort by name, date or size |
+| <kbd>D</kbd> | Compare with the next photo (arrows change the right one) |
 
 ### Zoom and view
 
@@ -81,6 +88,8 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 | <kbd>Ctrl</kbd> + <kbd>1</kbd> | Actual size (100 %) |
 | <kbd>Ctrl</kbd> + <kbd>F</kbd> | Fill the window |
 | <kbd>R</kbd> | Rotate |
+| <kbd>H</kbd> &nbsp;/&nbsp; <kbd>V</kbd> | Flip horizontally / vertically |
+| <kbd>P</kbd> | Pick a color (click to copy it) |
 | <kbd>F</kbd> &nbsp;/&nbsp; <kbd>Double click</kbd> | Full screen |
 | <kbd>I</kbd> | Info panel |
 
@@ -91,7 +100,11 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 | <kbd>F2</kbd> | Rename |
 | <kbd>Delete</kbd> | Move to the Recycle Bin |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> | Copy the file |
-| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the rotation |
+| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the rotation (in a video, save the frame) |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | Save as: convert and resize |
+| <kbd>Ctrl</kbd> + <kbd>V</kbd> | Paste an image or file |
+| <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo delete |
+| <kbd>Ctrl</kbd> + <kbd>P</kbd> | Print |
 | <kbd>C</kbd> | Crop |
 | <kbd>Enter</kbd> | Save the crop as a copy |
 
@@ -103,6 +116,8 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 | <kbd>↑</kbd> &nbsp;/&nbsp; <kbd>↓</kbd> | Volume up / down |
 | <kbd>M</kbd> | Mute |
 | <kbd>L</kbd> | Repeat |
+| <kbd>,</kbd> &nbsp;/&nbsp; <kbd>.</kbd> | Previous / next frame (also in GIFs) |
+| <kbd>T</kbd> | Show / hide subtitles |
 
 ### General
 
@@ -110,6 +125,7 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 | --- | --- |
 | <kbd>Right click</kbd> &nbsp;/&nbsp; <kbd>Menu</kbd> | Open the menu |
 | <kbd>Esc</kbd> | Leave crop or full screen, close the file or the app |
+| <kbd>F1</kbd> | Show the shortcuts in the viewer |
 | <kbd>Q</kbd> | Quit |
 
 ## Build
