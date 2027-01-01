@@ -67,66 +67,23 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 
 ## Keyboard and mouse
 
-### Browse
+Press <kbd>F1</kbd> in the viewer to see this list; <kbd>Right click</kbd> opens the menu, <kbd>Esc</kbd> goes back or closes and <kbd>Q</kbd> quits.
 
-| Keys | Action |
-| --- | --- |
-| <kbd>←</kbd> &nbsp;/&nbsp; <kbd>→</kbd> | Previous / next file (in a video: back / forward 5 s) |
-| <kbd>Page Up</kbd> &nbsp;/&nbsp; <kbd>Page Down</kbd> | Previous / next file |
-| <kbd>Tab</kbd> | Show / hide the folder list and panels |
-| <kbd>F5</kbd> | Slideshow |
-| <kbd>O</kbd> | Sort by name, date or size |
-| <kbd>D</kbd> | Compare with the next photo (arrows change the right one) |
-
-### Zoom and view
-
-| Keys | Action |
-| --- | --- |
-| <kbd>Wheel</kbd> | Zoom at the cursor |
-| <kbd>+</kbd> &nbsp;/&nbsp; <kbd>−</kbd> | Zoom in / out |
-| <kbd>0</kbd> | Fit to window |
-| <kbd>Ctrl</kbd> + <kbd>1</kbd> | Actual size (100 %) |
-| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Fill the window |
-| <kbd>R</kbd> | Rotate |
-| <kbd>H</kbd> &nbsp;/&nbsp; <kbd>V</kbd> | Flip horizontally / vertically |
-| <kbd>P</kbd> | Pick a color (click to copy it) |
-| <kbd>F</kbd> &nbsp;/&nbsp; <kbd>Double click</kbd> | Full screen |
-| <kbd>I</kbd> | Info panel |
-
-### Files
-
-| Keys | Action |
-| --- | --- |
-| <kbd>F2</kbd> | Rename |
-| <kbd>Delete</kbd> | Move to the Recycle Bin |
-| <kbd>Ctrl</kbd> + <kbd>C</kbd> | Copy the file |
-| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the rotation (in a video, save the frame) |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | Save as: convert and resize |
-| <kbd>Ctrl</kbd> + <kbd>V</kbd> | Paste an image or file |
-| <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo delete |
-| <kbd>Ctrl</kbd> + <kbd>P</kbd> | Print |
-| <kbd>C</kbd> | Crop |
-| <kbd>Enter</kbd> | Save the crop as a copy |
-
-### Video and sound
-
-| Keys | Action |
-| --- | --- |
-| <kbd>Space</kbd> | Play / pause |
-| <kbd>↑</kbd> &nbsp;/&nbsp; <kbd>↓</kbd> | Volume up / down |
-| <kbd>M</kbd> | Mute |
-| <kbd>L</kbd> | Repeat |
-| <kbd>,</kbd> &nbsp;/&nbsp; <kbd>.</kbd> | Previous / next frame (also in GIFs) |
-| <kbd>T</kbd> | Show / hide subtitles |
-
-### General
-
-| Keys | Action |
-| --- | --- |
-| <kbd>Right click</kbd> &nbsp;/&nbsp; <kbd>Menu</kbd> | Open the menu |
-| <kbd>Esc</kbd> | Leave crop or full screen, close the file or the app |
-| <kbd>F1</kbd> | Show the shortcuts in the viewer |
-| <kbd>Q</kbd> | Quit |
+<table>
+<tr><th colspan="2" align="left">Browse and view</th><td width="48"></td><th colspan="2" align="left">Files</th></tr>
+<tr><td nowrap><kbd>←</kbd>&nbsp;&nbsp;<kbd>→</kbd></td><td nowrap>Previous / next file (video: 5 s)</td><td width="48"></td><td nowrap><kbd>F2</kbd></td><td nowrap>Rename</td></tr>
+<tr><td nowrap><kbd>Wheel</kbd>&nbsp;&nbsp;<kbd>+</kbd>&nbsp;&nbsp;<kbd>−</kbd></td><td nowrap>Zoom</td><td width="48"></td><td nowrap><kbd>Del</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>Z</kbd></td><td nowrap>Recycle Bin / undo</td></tr>
+<tr><td nowrap><kbd>0</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>1</kbd></td><td nowrap>Fit / actual size</td><td width="48"></td><td nowrap><kbd>Ctrl</kbd> + <kbd>C</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>V</kbd></td><td nowrap>Copy / paste</td></tr>
+<tr><td nowrap><kbd>F</kbd></td><td nowrap>Full screen</td><td width="48"></td><td nowrap><kbd>C</kbd>&nbsp;&nbsp;<kbd>Enter</kbd></td><td nowrap>Crop / save the copy</td></tr>
+<tr><td nowrap><kbd>R</kbd>&nbsp;&nbsp;<kbd>H</kbd>&nbsp;&nbsp;<kbd>V</kbd></td><td nowrap>Rotate / flip</td><td width="48"></td><td nowrap><kbd>Ctrl</kbd> + <kbd>S</kbd></td><td nowrap>Save rotation or video frame</td></tr>
+<tr><td nowrap><kbd>I</kbd></td><td nowrap>Info panel</td><td width="48"></td><td nowrap><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd></td><td nowrap>Save as (convert, resize)</td></tr>
+<tr><td nowrap><kbd>D</kbd></td><td nowrap>Compare two photos</td><td width="48"></td><td nowrap><kbd>Ctrl</kbd> + <kbd>P</kbd></td><td nowrap>Print</td></tr>
+<tr><td nowrap><kbd>P</kbd></td><td nowrap>Pick a color</td><td width="48"></td><td colspan="2"><b>Video</b></td></tr>
+<tr><td nowrap><kbd>O</kbd></td><td nowrap>Change sort order</td><td width="48"></td><td nowrap><kbd>Space</kbd></td><td nowrap>Play / pause</td></tr>
+<tr><td nowrap><kbd>F5</kbd></td><td nowrap>Slideshow</td><td width="48"></td><td nowrap><kbd>↑</kbd>&nbsp;&nbsp;<kbd>↓</kbd>&nbsp;&nbsp;<kbd>M</kbd></td><td nowrap>Volume / mute</td></tr>
+<tr><td nowrap><kbd>Tab</kbd></td><td nowrap>Folder list</td><td width="48"></td><td nowrap><kbd>,</kbd>&nbsp;&nbsp;<kbd>.</kbd></td><td nowrap>Frame by frame</td></tr>
+<tr><td></td><td></td><td width="48"></td><td nowrap><kbd>L</kbd>&nbsp;&nbsp;<kbd>T</kbd></td><td nowrap>Repeat / subtitles</td></tr>
+</table>
 
 ## Build
 
