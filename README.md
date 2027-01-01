@@ -22,6 +22,7 @@
 <p align="center">
   <a href="https://github.com/imczars-exe/rustyviewer/releases/latest"><b>⬇️ Download</b></a> ·
   <a href="#features">Features</a> ·
+  <a href="#keyboard-and-mouse">Keys</a> ·
   <a href="#build">Build</a>
 </p>
 
@@ -58,6 +59,58 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 <p align="center">
   <img src="assets/readme/crop.png" width="80%" alt="Cropping a photo and saving a copy">
 </p>
+
+## Keyboard and mouse
+
+### Browse
+
+| Keys | Action |
+| --- | --- |
+| <kbd>←</kbd> &nbsp;/&nbsp; <kbd>→</kbd> | Previous / next file (in a video: back / forward 5 s) |
+| <kbd>Page Up</kbd> &nbsp;/&nbsp; <kbd>Page Down</kbd> | Previous / next file |
+| <kbd>Tab</kbd> | Show / hide the folder list and panels |
+| <kbd>F5</kbd> | Slideshow |
+
+### Zoom and view
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Wheel</kbd> | Zoom at the cursor |
+| <kbd>+</kbd> &nbsp;/&nbsp; <kbd>−</kbd> | Zoom in / out |
+| <kbd>0</kbd> | Fit to window |
+| <kbd>Ctrl</kbd> + <kbd>1</kbd> | Actual size (100 %) |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Fill the window |
+| <kbd>R</kbd> | Rotate |
+| <kbd>F</kbd> &nbsp;/&nbsp; <kbd>Double click</kbd> | Full screen |
+| <kbd>I</kbd> | Info panel |
+
+### Files
+
+| Keys | Action |
+| --- | --- |
+| <kbd>F2</kbd> | Rename |
+| <kbd>Delete</kbd> | Move to the Recycle Bin |
+| <kbd>Ctrl</kbd> + <kbd>C</kbd> | Copy the file |
+| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the rotation |
+| <kbd>C</kbd> | Crop |
+| <kbd>Enter</kbd> | Save the crop as a copy |
+
+### Video and sound
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Space</kbd> | Play / pause |
+| <kbd>↑</kbd> &nbsp;/&nbsp; <kbd>↓</kbd> | Volume up / down |
+| <kbd>M</kbd> | Mute |
+| <kbd>L</kbd> | Repeat |
+
+### General
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Right click</kbd> &nbsp;/&nbsp; <kbd>Menu</kbd> | Open the menu |
+| <kbd>Esc</kbd> | Leave crop or full screen, close the file or the app |
+| <kbd>Q</kbd> | Quit |
 
 ## Build
 
