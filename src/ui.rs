@@ -39,6 +39,8 @@ const COPIAR: char = '\u{E8C8}';
 const RUTA: char = '\u{E71B}';
 const ABRIR_CON: char = '\u{E7AC}';
 const AJUSTES: char = '\u{E713}';
+const MARCADO: char = '\u{E73A}';
+const SIN_MARCAR: char = '\u{E739}';
 const ELIMINAR: char = '\u{E74D}';
 
 /// Órdenes del menú de clic derecho.
@@ -54,6 +56,7 @@ pub enum Opcion {
     Fondo,
     Eliminar,
     Predeterminado,
+    Ampliar,
     Renombrar,
     GuardarGiro,
     Presentacion,
@@ -370,21 +373,7 @@ impl Lienzo<'_> {
         let (atras, adelante) = (self.app.historial.puede(-1), self.app.historial.puede(1));
         self.boton(self.px(64.0), y, ATRAS, Zona::Atras, if atras { texto } else { tenue });
         self.boton(self.px(100.0), y, ADELANTE, Zona::Adelante, if adelante { texto } else { tenue });
-        let ventana = [
-            (MINIMIZAR, Zona::Minimizar),
-            (if self.app.maximizada { RESTAURAR } else { MAXIMIZAR }, Zona::Maximizar),
-            (CERRAR, Zona::Cerrar),
-        ];
-        for (i, (ch, z)) in ventana.into_iter().enumerate() {
-            let x0 = ancho - self.px(46.0) * (3 - i) as f32;
-            let r = rect(x0, 0.0, x0 + self.px(46.0), alto - 1.0);
-            let cerrar = matches!(z, Zona::Cerrar);
-            let encima = self.zona(r, z);
-            if encima {
-                self.g.caja(r, 0.0, if cerrar { [0.77, 0.17, 0.11] } else { self.app.aspecto.elegido });
-            }
-            self.icono(x0 + self.px(23.0), y, ch, 10.0, if cerrar && encima { [1.0; 3] } else { texto });
-        }
+        self.botones_ventana(ancho, alto);
         let mut derecha = ancho - self.px(46.0) * 3.0 - self.px(28.0);
         let raya = derecha + self.px(22.0);
         self.g.caja(rect(raya, self.px(14.0), raya + 1.0, alto - self.px(14.0)), 0.0, self.app.aspecto.borde);
@@ -658,6 +647,25 @@ impl Lienzo<'_> {
         }
     }
 
+    fn botones_ventana(&mut self, ancho: f32, alto: f32) {
+        let texto = self.app.aspecto.texto;
+        let ventana = [
+            (MINIMIZAR, Zona::Minimizar),
+            (if self.app.maximizada || self.app.completa { RESTAURAR } else { MAXIMIZAR }, Zona::Maximizar),
+            (CERRAR, Zona::Cerrar),
+        ];
+        for (i, (ch, z)) in ventana.into_iter().enumerate() {
+            let x0 = ancho - self.px(46.0) * (3 - i) as f32;
+            let r = rect(x0, 0.0, x0 + self.px(46.0), alto - 1.0);
+            let cerrar = matches!(z, Zona::Cerrar);
+            let encima = self.zona(r, z);
+            if encima {
+                self.g.caja(r, 0.0, if cerrar { [0.77, 0.17, 0.11] } else { self.app.aspecto.elegido });
+            }
+            self.icono(x0 + self.px(23.0), alto / 2.0, ch, 10.0, if cerrar && encima { [1.0; 3] } else { texto });
+        }
+    }
+
     /// En pantalla completa: una sola barra flotante.
     fn flotante(&mut self, ancho: f32, alto: f32) {
         let mut botones = vec![(ANTERIOR, Zona::Anterior), (SIGUIENTE, Zona::Siguiente)];
@@ -764,7 +772,8 @@ impl Lienzo<'_> {
             filas.push(Some((PRESENTAR, t.presentacion, Opcion::Presentacion)));
         }
         filas.extend([None, Some((NOMBRE, t.renombrar, Opcion::Renombrar)), Some((ELIMINAR, t.borrar, Opcion::Eliminar))]);
-        filas.extend([None, Some((AJUSTES, t.predeterminado, Opcion::Predeterminado))]);
+        filas.extend([None, Some((if self.app.ampliar { MARCADO } else { SIN_MARCAR }, t.ampliar, Opcion::Ampliar))]);
+        filas.push(Some((AJUSTES, t.predeterminado, Opcion::Predeterminado)));
         let (fila, raya, m) = (self.px(32.0), self.px(9.0), self.px(6.0));
         let h: f32 = filas.iter().map(|f| if f.is_some() { fila } else { raya }).sum::<f32>() + m * 2.0;
         let w = self.px(230.0);
@@ -805,15 +814,15 @@ impl Lienzo<'_> {
         let (vw, vh) = if tumbada { (h, w) } else { (w, h) };
         let (aw, ah) = (area.right - area.left, area.bottom - area.top);
         let (zoom, despl) = self.app.vista_zoom();
-        // Un video llena el hueco y el recorte necesita sitio para sus tiradores; una foto pequeña, no.
-        let estirar = self.app.recortando || matches!(self.app.contenido, Contenido::Video(_));
         let (vw, vh) = (vw as f32, vh as f32);
-        let base = files::encaje((vw, vh), (aw, ah), estirar);
+        let base = self.app.encaje().0;
         let e = base * 2f32.powf(zoom);
         let meta = base * 2f32.powf(self.app.zoom);
         self.app.ampliacion = meta;
         self.app.despl = files::limitar(self.app.despl, (vw * meta, vh * meta), (aw, ah));
-        let despl = files::limitar(despl, (vw * e, vh * e), (aw, ah));
+        // Mientras se desliza va en línea de un destino al otro. Limitarlo en cada cuadro daba
+        // tirones de lado al cruzar el ancho de la ventana.
+        let despl = if self.app.desde.is_some() { despl } else { self.app.despl };
         let (dw, dh) = (w as f32 * e, h as f32 * e);
         let (cx, cy) = ((area.left + area.right) / 2.0 + despl.0, (area.top + area.bottom) / 2.0 + despl.1);
         self.g.recortar(area);
@@ -833,6 +842,8 @@ fn area_de_fondo(a: D2D_RECT_F, aire: f32) -> D2D_RECT_F {
 }
 
 pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
+    // Antes de borrar las zonas: de ellas depende que el cursor esté sobre los controles.
+    let controles = app.controles_visibles();
     app.zonas.clear();
     app.area_lista = None;
     app.area_volumen = None;
@@ -861,8 +872,15 @@ pub fn dibujar(g: &mut Gfx, app: &mut App, ancho: f32, alto: f32) {
         }
         if l.app.recortando {
             l.barra_recorte(ancho / 2.0, arriba / 2.0);
-        } else if l.app.controles_visibles() {
+        } else if controles {
             l.flotante(ancho, alto);
+        }
+        // Los botones de ventana solo salen con el cursor en su esquina.
+        let (x, y) = l.app.raton;
+        let (w, h) = (l.px(46.0) * 3.0, l.px(40.0));
+        if !l.app.recortando && x >= ancho - w && (0.0..h).contains(&y) {
+            l.panel(rect(ancho - w, 0.0, ancho, h), 0.0);
+            l.botones_ventana(ancho, h);
         }
     } else {
         let (cabeza, pie) = (l.px(52.0), l.px(36.0));

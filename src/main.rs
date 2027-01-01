@@ -77,6 +77,8 @@ pub struct App {
     /// Fecha de modificación del archivo abierto, ya en el formato de Windows.
     pub fecha: String,
     pub completa: bool,
+    /// Las fotos pequeñas se estiran hasta llenar la ventana.
+    pub ampliar: bool,
     /// El campo de "Renombrar", mientras está abierto.
     pub nombre_nuevo: Option<files::Campo>,
     pub repetir: bool,
@@ -283,7 +285,8 @@ impl App {
     }
 
     pub fn controles_visibles(&self) -> bool {
-        self.arrastre.is_some() || self.movido.elapsed().as_secs_f32() < 2.5
+        // Con el cursor encima de ellos no se esconden.
+        self.arrastre.is_some() || self.movido.elapsed().as_secs_f32() < 2.5 || self.zona_en(self.raton.0, self.raton.1).is_some()
     }
 
     fn explorar(&mut self, dir: Option<PathBuf>) {
@@ -400,8 +403,9 @@ impl App {
         if let Some((z, d, cuando)) = self.desde {
             let t = cuando.elapsed().as_secs_f32();
             if t < files::DURA_ZOOM {
-                let f = |a, b| files::deslizar(a, b, t);
-                return (f(z, self.zoom), (f(d.0, self.despl.0), f(d.1, self.despl.1)));
+                let ahora = files::deslizar(z, self.zoom, t);
+                let u = files::avance(z, self.zoom, ahora, files::deslizar(0.0, 1.0, t));
+                return (ahora, (d.0 + (self.despl.0 - d.0) * u, d.1 + (self.despl.1 - d.1) * u));
             }
             self.desde = None;
         }
@@ -415,13 +419,47 @@ impl App {
         self.desde = Some((z, d, Instant::now()));
     }
 
+    /// Escala de la foto sin zoom y sus medidas tal como se ve.
+    pub fn encaje(&self) -> (f32, (f32, f32)) {
+        let (w, h) = self.medidas_vistas();
+        let m = self.area_media;
+        // Un video llena el hueco y el recorte necesita sitio para sus tiradores; una foto pequeña, solo si se pide.
+        let estirar = self.recortando || self.ampliar || matches!(self.contenido, Contenido::Video(_));
+        let foto = (w.max(1) as f32, h.max(1) as f32);
+        (files::encaje(foto, (m.right - m.left, m.bottom - m.top), estirar), foto)
+    }
+
+    /// Pone el nivel `zoom` sin mover lo que hay en `ancla` (desde el centro).
+    fn zoom_a(&mut self, zoom: f32, ancla: (f32, f32)) {
+        let despl = if zoom == 0.0 { (0.0, 0.0) } else { files::anclar(self.despl, ancla, 2f32.powf(zoom - self.zoom)) };
+        self.acercar(zoom, despl);
+    }
+
+    /// Ctrl+0, Ctrl+1 y Ctrl+F: tamaño real o llenar la ventana; repetido, vuelve a ajustar.
+    fn alternar_zoom(&mut self, llenar: bool) {
+        let (base, (w, h)) = self.encaje();
+        let m = self.area_media;
+        let objetivo = if llenar { ((m.right - m.left) / w).max((m.bottom - m.top) / h) } else { 1.0 };
+        let nivel = (objetivo / base).log2();
+        self.zoom_a(if (self.zoom - nivel).abs() < 0.01 { 0.0 } else { nivel }, (0.0, 0.0));
+    }
+
+    fn alternar_ampliar(&mut self) {
+        self.ampliar = !self.ampliar;
+        if let Some(marca) = files::marca("enlarge") {
+            files::recordar(&marca, self.ampliar);
+        }
+        self.zoom_a(0.0, (0.0, 0.0));
+    }
+
     /// Acerca o aleja `pasos` sin mover lo que hay en `punto` (o en el centro).
     fn zoom_en(&mut self, pasos: f32, punto: Option<(f32, f32)>) {
-        // Alejar llega hasta como se abrió, no más.
-        let nuevo = (self.zoom + pasos).clamp(0.0, 5.0);
+        // Alejar llega hasta como se abrió, no más; acercar, hasta el 800 %, como Fotos de Windows.
+        let tope = (8.0 / self.encaje().0).log2().max(0.0);
+        let nuevo = (self.zoom + pasos).clamp(self.zoom.min(0.0), tope);
         let m = self.area_media;
         let ancla = punto.map_or((0.0, 0.0), |(x, y)| (x - (m.left + m.right) / 2.0, y - (m.top + m.bottom) / 2.0));
-        self.acercar(nuevo, files::anclar(self.despl, ancla, 2f32.powf(nuevo - self.zoom)));
+        self.zoom_a(nuevo, ancla);
     }
 
     /// Tras borrar: pasa al siguiente (o al anterior). Si el archivo sigue ahí, lo vuelve a abrir.
@@ -556,7 +594,7 @@ impl App {
             Zona::Completa => return Some(Accion::Completa),
             Zona::Alejar => self.zoom_en(-0.25, None),
             Zona::Acercar => self.zoom_en(0.25, None),
-            Zona::Ajustar => self.acercar(0.0, (0.0, 0.0)),
+            Zona::Ajustar => self.zoom_a(0.0, (0.0, 0.0)),
             Zona::Girar => self.girar(),
             Zona::Recortar => self.alternar_recorte(),
             Zona::Cancelar => self.alternar_recorte(),
@@ -603,6 +641,10 @@ impl App {
                         None
                     }
                     Opcion::Predeterminado => Some(Accion::Predeterminado),
+                    Opcion::Ampliar => {
+                        self.alternar_ampliar();
+                        None
+                    }
                     Opcion::Girar => {
                         self.girar();
                         None
@@ -629,7 +671,7 @@ impl App {
             self.poner_volumen(self.volumen + 0.05 * pasos.signum() as f64, false);
         } else {
             let punto = (x >= 0.0).then_some((x, y));
-            self.zoom_en(0.1 * pasos.signum(), punto);
+            self.zoom_en(files::PASO_RUEDA * pasos, punto);
         }
     }
 
@@ -660,6 +702,16 @@ impl App {
         }
         // SAFETY: consulta del teclado.
         if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            // Ctrl+F llena la ventana; con Mayús, tamaño real.
+            let mayus = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            match t {
+                VK_ADD | VK_OEM_PLUS => self.zoom_en(0.25, None),
+                VK_SUBTRACT | VK_OEM_MINUS => self.zoom_en(-0.25, None),
+                VK_0 | VK_NUMPAD0 => self.zoom_a(0.0, (0.0, 0.0)),
+                VK_1 | VK_NUMPAD1 => self.alternar_zoom(false),
+                VK_F => self.alternar_zoom(!mayus),
+                _ => {}
+            }
             return match t {
                 VK_C if self.archivo.is_some() => Some(Accion::CopiarArchivo),
                 VK_S if self.puede_guardar_giro() => Some(Accion::GuardarGiro),
@@ -702,7 +754,7 @@ impl App {
             VK_I => self.info = !self.info,
             VK_ADD | VK_OEM_PLUS => self.zoom_en(0.25, None),
             VK_SUBTRACT | VK_OEM_MINUS => self.zoom_en(-0.25, None),
-            VK_0 | VK_NUMPAD0 => self.acercar(0.0, (0.0, 0.0)),
+            VK_0 | VK_NUMPAD0 => self.zoom_a(0.0, (0.0, 0.0)),
             VK_DELETE => return Some(Accion::Eliminar),
             VK_ESCAPE if self.completa => return Some(Accion::Completa),
             // Con la lista a la vista solo se cierra el archivo; abierto suelto, el programa.
@@ -820,6 +872,11 @@ unsafe fn ejecutar(h: HWND, accion: Accion) {
                 }
             }
             Accion::Minimizar => _ = ShowWindow(h, SW_MINIMIZE),
+            // En pantalla completa, el botón de ventana sale de ella y deja la ventana maximizada.
+            Accion::Maximizar if con_estado(|e| e.app.completa) == Some(true) => {
+                pantalla_completa(h);
+                let _ = ShowWindow(h, SW_MAXIMIZE);
+            }
             Accion::Maximizar => _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
             Accion::Cerrar => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Accion::Completa => pantalla_completa(h),
@@ -1180,6 +1237,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 tope.y = ((560.0 * e) as i32).min(GetSystemMetrics(SM_CYMAXIMIZED));
                 return LRESULT(0);
             }
+            // Alt sola abre un menú que esta ventana no tiene y deja paradas las animaciones y el video.
+            WM_SYSCOMMAND if w.0 & 0xFFF0 == SC_KEYMENU as usize && l.0 == 0 => return LRESULT(0),
             WM_NCHITTEST => return LRESULT(zona_no_cliente(h, l) as isize),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1567,6 +1626,7 @@ fn main() -> Result<()> {
             vista: Default::default(),
             fecha: String::new(),
             completa: false,
+            ampliar: files::marca("enlarge").is_some_and(|m| m.exists()),
             bienvenida: files::marca("welcomed").is_some_and(|m| !m.exists()),
             maximizada: false,
             zoom: 0.0,

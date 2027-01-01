@@ -249,6 +249,7 @@ pub struct Textos {
     pub fondo: &'static str,
     pub borrar: &'static str,
     pub predeterminado: &'static str,
+    pub ampliar: &'static str,
     pub pregunta: &'static str,
     pub nota: &'static str,
     pub elegir: &'static str,
@@ -300,6 +301,7 @@ pub const INGLES: Textos = Textos {
     fondo: "Set as wallpaper",
     borrar: "Delete",
     predeterminado: "Set as default viewer",
+    ampliar: "Enlarge small images",
     pregunta: "Use rustyviewer for your photos and videos?",
     nota: "Windows will ask you to confirm each format",
     elegir: "Choose",
@@ -351,6 +353,7 @@ pub const ESPANOL: Textos = Textos {
     fondo: "Fondo de pantalla",
     borrar: "Eliminar",
     predeterminado: "Visor predeterminado",
+    ampliar: "Agrandar pequeñas",
     pregunta: "¿Usar rustyviewer para tus fotos y videos?",
     nota: "Windows te pedirá confirmar cada formato",
     elegir: "Elegir",
@@ -402,6 +405,7 @@ pub const COREANO: Textos = Textos {
     fondo: "배경 화면으로 설정",
     borrar: "삭제",
     predeterminado: "기본 뷰어로 설정",
+    ampliar: "작은 이미지 확대",
     pregunta: "사진과 동영상을 rustyviewer로 여시겠습니까?",
     nota: "Windows에서 형식마다 확인해야 합니다",
     elegir: "선택",
@@ -661,12 +665,15 @@ impl Aspecto {
 }
 
 /// Cuánto dura el deslizamiento del zoom, en segundos.
-pub const DURA_ZOOM: f32 = 0.12;
+pub const DURA_ZOOM: f32 = 0.31;
+/// Lo que acerca una muesca de la rueda: ×1,1.
+pub const PASO_RUEDA: f32 = 0.1375;
 
 /// Punto entre `a` y `b` a los `t` segundos de empezar, frenando al llegar.
+/// Duración, curva y paso salen de grabar el zoom de Fotos de Windows.
 pub fn deslizar(a: f32, b: f32, t: f32) -> f32 {
     let p = 1.0 - (t / DURA_ZOOM).clamp(0.0, 1.0);
-    b + (a - b) * p * p * p
+    b + (a - b) * p * p
 }
 
 /// Escala a la que se ve la foto sin zoom: cabe entera y, si es más pequeña que el hueco, no se estira.
@@ -689,6 +696,13 @@ pub fn anclar(d: (f32, f32), ancla: (f32, f32), k: f32) -> (f32, f32) {
     (ancla.0 + (d.0 - ancla.0) * k, ancla.1 + (d.1 - ancla.1) * k)
 }
 
+/// Parte recorrida del desplazamiento cuando el zoom va por `z`, de `z0` a `z1`: la misma que
+/// del tamaño, para que lo que está bajo el cursor no se mueva. Sin cambio de tamaño, `tiempo`.
+pub fn avance(z0: f32, z1: f32, z: f32, tiempo: f32) -> f32 {
+    let (a, b) = (2f32.powf(z0), 2f32.powf(z1));
+    if (b - a).abs() < 1e-4 { tiempo } else { (2f32.powf(z) - a) / (b - a) }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -708,8 +722,20 @@ mod tests {
         assert_eq!(deslizar(1.0, 2.0, 0.0), 1.0);
         assert_eq!(deslizar(1.0, 2.0, DURA_ZOOM), 2.0);
         assert_eq!(deslizar(1.0, 2.0, 9.0), 2.0);
-        let medio = deslizar(1.0, 2.0, DURA_ZOOM / 2.0);
-        assert!(medio > 1.5 && medio < 2.0);
+        assert_eq!(deslizar(1.0, 2.0, DURA_ZOOM / 2.0), 1.75);
+    }
+
+    #[test]
+    fn lo_que_hay_bajo_el_cursor_no_se_mueve_mientras_se_acerca() {
+        use super::{anclar, avance};
+        let (ancla, z1) = ((100.0, 200.0), 1.4f32);
+        let fin = anclar((0.0, 0.0), ancla, 2f32.powf(z1));
+        for z in [0.2, 0.7, 1.1] {
+            let (u, k) = (avance(0.0, z1, z, 0.5), 2f32.powf(z));
+            let punto = fin.1 * u + ancla.1 * k;
+            assert!((punto - ancla.1).abs() < 0.01, "{punto}");
+        }
+        assert_eq!(avance(1.0, 1.0, 1.0, 0.5), 0.5);
     }
 
     #[test]

@@ -200,7 +200,7 @@ pub fn desinstalar() {
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
-    for marca in ["welcomed", "fullscreen", "volume"].into_iter().filter_map(crate::files::marca) {
+    for marca in ["welcomed", "fullscreen", "volume", "enlarge"].into_iter().filter_map(crate::files::marca) {
         let _ = std::fs::remove_file(&marca);
         // Solo se quita la carpeta si quedó vacía.
         let _ = marca.parent().map(std::fs::remove_dir);

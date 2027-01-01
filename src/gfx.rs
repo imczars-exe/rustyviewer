@@ -81,6 +81,8 @@ impl Gfx {
             // El motor de video usa el mismo dispositivo desde sus hilos.
             let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let dxgi: IDXGIDevice = d3d.cast()?;
+            // Un solo cuadro en cola: con más, el zoom va por detrás de la rueda.
+            let _ = d3d.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1);
             let fabrica: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let ctx = fabrica.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dxgi_fabrica: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
