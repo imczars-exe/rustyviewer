@@ -1337,7 +1337,11 @@ mod tests {
             let destino = dir.join(format!("d.{ext}"));
             // Reducida a la mitad y tumbada.
             super::convertir(&origen, &destino, Some((90.0, true)), 2).unwrap();
-            let (w, h, _) = super::pixeles_girados(&destino, 0.0, false).unwrap();
+            // Windows Server (donde corre la publicación) no trae lector de WebP.
+            let (w, h, _) = match ext {
+                "webp" => super::webp(&destino).unwrap(),
+                _ => super::pixeles_girados(&destino, 0.0, false).unwrap(),
+            };
             assert_eq!((ext, w, h), (ext, 2, 4));
         }
         assert!(super::convertir(&dir.join("no.png"), &dir.join("x.jpg"), None, 0).is_err());
