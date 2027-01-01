@@ -55,6 +55,10 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 <sub>RAW, HEIC, WebP and AVIF may need Microsoft's free extensions. SVG is drawn without text or style sheets, and PSD shows the flattened image.</sub>
 
 <p align="center">
+  <img src="assets/readme/compare.png" width="80%" alt="Comparing two photos side by side">
+</p>
+
+<p align="center">
   <img src="assets/readme/crop.png" width="80%" alt="Cropping a photo and saving a copy">
 </p>
 
