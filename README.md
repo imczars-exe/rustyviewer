@@ -38,28 +38,21 @@
 
 Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer/releases/latest), unzip it and run `rustyviewer.exe`, or install it from the add-on store inside rustyfiles.
 
+`rustyviewer --uninstall` removes its registry entries and its data folder (`%APPDATA%\rustyviewer`).
+
 ## Features
 
-- Formats: JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW), MP4, MKV, MOV, AVI and WebM.
-- RAW files need Microsoft's free Raw Image Extension and show the preview the camera stored in them. SVG is drawn without text or style sheets; PSD shows the flattened image.
-- Plays animated GIF, WebP and AVIF. WebP and AVIF need Microsoft's free WebP, HEIF and AV1 extensions; AVIF is shown without transparency.
-- Folder list with thumbnails, clickable path and back/forward like File Explorer.
-- Esc closes the app, or only the open file when the folder list is showing; in crop mode or fullscreen it leaves that first.
-- Delete key moves the file to the Recycle Bin; info panel (I) with path, date, size and the camera's EXIF data; undo a delete with Ctrl+Z.
-- Save as (Ctrl+Shift+S): convert to JPG, PNG, WebP, BMP or TIFF, resize, and do the whole folder at once.
-- Compare two photos side by side with synced zoom (D), pick a color (P), flip (H / V).
-- Paste an image or a copied file (Ctrl+V), print (Ctrl+P), sort the folder by name, date or size (O).
-- Step through video and GIF frame by frame (`,` and `.`), save a frame as an image, and show `.srt` / `.vtt` subtitles (T).
-- Crop (C): resize the frame by its handles, free or with a fixed aspect ratio, and save a copy wherever you choose.
-- Rename (F2), copy (Ctrl+C) and save a rotation (Ctrl+S).
-- `rustyviewer --uninstall` removes its registry entries and its data folder (`%APPDATA%\rustyviewer`).
-- Slideshow (F5); video repeat (L) and speed; the volume is remembered.
-- Arrows wrap around at both ends of the folder.
-- Remembers full screen; the right-click menu can register it as your default viewer.
-- Opens your Pictures folder when started without a file.
-- Follows rustyfiles' theme, colours, font and text size (`look.json`).
-- Speaks Spanish, English or Korean, following rustyfiles' language (or Windows' when there is none).
-- A single exe with no runtime to install: built-in decoders for JPEG XL, PNG, WebP and progressive JPEG; everything else uses Windows' WIC, Direct2D and Media Foundation.
+- **Formats:** JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW, MP4, MKV, MOV, AVI and WebM, animations included.
+- **Browsing:** folder list with thumbnails, clickable path and back/forward like File Explorer.
+- **Quick edits:** crop, rotate and flip.
+- **Convert:** change format and size, for one photo or the whole folder.
+- **Tools:** compare two photos side by side, pick a color, camera info, paste and print.
+- **Video:** frame by frame, save a frame, subtitles, speed and repeat.
+- **Files:** rename, delete with undo, sort by name, date or size, set as default viewer.
+- **Look and language:** follows rustyfiles' theme; English, Spanish or Korean.
+- **A single exe**, with no runtime to install.
+
+<sub>RAW, HEIC, WebP and AVIF may need Microsoft's free extensions. SVG is drawn without text or style sheets, and PSD shows the flattened image.</sub>
 
 <p align="center">
   <img src="assets/readme/crop.png" width="80%" alt="Cropping a photo and saving a copy">
@@ -82,7 +75,7 @@ Press <kbd>F1</kbd> in the viewer to see this list; <kbd>Right click</kbd> opens
 <tr><td nowrap><kbd>O</kbd></td><td nowrap>Change sort order</td><td width="48"></td><td nowrap><kbd>Space</kbd></td><td nowrap>Play / pause</td></tr>
 <tr><td nowrap><kbd>F5</kbd></td><td nowrap>Slideshow</td><td width="48"></td><td nowrap><kbd>↑</kbd>&nbsp;&nbsp;<kbd>↓</kbd>&nbsp;&nbsp;<kbd>M</kbd></td><td nowrap>Volume / mute</td></tr>
 <tr><td nowrap><kbd>Tab</kbd></td><td nowrap>Folder list</td><td width="48"></td><td nowrap><kbd>,</kbd>&nbsp;&nbsp;<kbd>.</kbd></td><td nowrap>Frame by frame</td></tr>
-<tr><td></td><td></td><td width="48"></td><td nowrap><kbd>L</kbd>&nbsp;&nbsp;<kbd>T</kbd></td><td nowrap>Repeat / subtitles</td></tr>
+<tr><td nowrap><kbd>Ctrl</kbd> + <kbd>F</kbd></td><td nowrap>Fill the window</td><td width="48"></td><td nowrap><kbd>L</kbd>&nbsp;&nbsp;<kbd>T</kbd></td><td nowrap>Repeat / subtitles</td></tr>
 </table>
 
 ## Build
