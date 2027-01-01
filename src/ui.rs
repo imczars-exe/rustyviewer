@@ -807,7 +807,9 @@ impl Lienzo<'_> {
         if self.app.hay_cuadro() {
             filas.push(Some((FOTO, t.guardar_cuadro, Opcion::GuardarCuadro)));
         }
-        filas.push(Some((IMPRIMIR, t.imprimir, Opcion::Imprimir)));
+        if matches!(self.app.contenido, Contenido::Foto(_)) {
+            filas.push(Some((IMPRIMIR, t.imprimir, Opcion::Imprimir)));
+        }
         let orden = match self.app.orden {
             files::Orden::Nombre => t.orden_nombre,
             files::Orden::Fecha => t.orden_fecha,

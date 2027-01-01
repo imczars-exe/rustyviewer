@@ -900,7 +900,7 @@ impl App {
             return match t {
                 VK_V => Some(Accion::Pegar),
                 VK_Z if !self.borrados.is_empty() => Some(Accion::Deshacer),
-                VK_P if self.archivo.is_some() => Some(Accion::Imprimir),
+                VK_P if matches!(self.contenido, Contenido::Foto(_)) => Some(Accion::Imprimir),
                 VK_C if self.archivo.is_some() => Some(Accion::CopiarArchivo),
                 VK_S if mayus && self.se_exporta() => Some(Accion::GuardarComo),
                 VK_S if self.hay_cuadro() => Some(Accion::GuardarCuadro),
@@ -1337,6 +1337,11 @@ unsafe fn preguntar_destino(h: HWND, propuesto: &Path) -> Option<PathBuf> {
     // SAFETY: objetos COM locales; la ruta devuelta se libera tras copiarla.
     let elegido = unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        // Sin ninguna personalización, en algunas versiones de Windows este diálogo no llega a salir:
+        // un grupo vacío, que no se ve, lo evita.
+        let extras: IFileDialogCustomize = d.cast().ok()?;
+        extras.StartVisualGroup(1, w!("")).ok()?;
+        extras.EndVisualGroup().ok()?;
         d.SetFileTypes(&tipos).ok()?;
         d.SetFileTypeIndex(indice).ok()?;
         d.SetDefaultExtension(&HSTRING::from(ext.as_str())).ok()?;
