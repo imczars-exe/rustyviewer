@@ -250,20 +250,54 @@ pub fn id3v2(cabecera: &[u8]) -> Option<DatosAudio> {
     Some(out)
 }
 
-/// Lee solo las etiquetas ID3 del principio (y, si faltan, los 128 bytes finales de ID3v1), sin cargar el audio entero.
+/// Lee solo las etiquetas y la carátula del contenedor (ID3, FLAC, Ogg/Opus, M4A o WAV), sin cargar el audio entero.
 pub fn datos_audio(ruta: &Path) -> DatosAudio {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(ruta) else { return DatosAudio::default() };
-    let mut cab = [0u8; 10];
-    let mut out = if f.read_exact(&mut cab).is_ok() && &cab[..3] == b"ID3" && let Some(largo) = sin_sinc(&cab[6..10]) {
+    let mut cab = [0u8; 12];
+    let n = f.read(&mut cab).unwrap_or(0);
+    if n < 4 {
+        return DatosAudio::default();
+    }
+    let mut out = DatosAudio::default();
+    let mut tras_id3 = 0u64;
+    if n >= 10 && &cab[..3] == b"ID3" && let Some(largo) = sin_sinc(&cab[6..10]) {
         let tope = largo.min(16 << 20);
+        let _ = f.seek(SeekFrom::Start(0));
         let mut todo = Vec::with_capacity(10 + tope);
-        todo.extend_from_slice(&cab);
-        let _ = (&mut f).take(tope as u64).read_to_end(&mut todo);
-        id3v2(&todo).unwrap_or_default()
-    } else {
-        DatosAudio::default()
-    };
+        let _ = (&mut f).take((10 + tope) as u64).read_to_end(&mut todo);
+        out = id3v2(&todo).unwrap_or_default();
+        tras_id3 = 10 + largo as u64;
+        let _ = f.seek(SeekFrom::Start(tras_id3));
+        let m = f.read(&mut cab).unwrap_or(0);
+        if m < 4 {
+            cab = [0; 12];
+        }
+    }
+    if &cab[..4] == b"fLaC" {
+        let _ = f.seek(SeekFrom::Start(tras_id3 + 4));
+        flac_de(&mut f, &mut out);
+        return out;
+    }
+    if tras_id3 == 0 {
+        if &cab[..4] == b"OggS" {
+            let _ = f.seek(SeekFrom::Start(0));
+            ogg_de(&mut f, &mut out);
+            return out;
+        }
+        if n >= 12 && &cab[..4] == b"RIFF" && &cab[8..12] == b"WAVE" {
+            let _ = f.seek(SeekFrom::Start(12));
+            wav_de(&mut f, &mut out);
+            return out;
+        }
+        if n >= 8 && &cab[4..8] == b"ftyp" {
+            if let Ok(fin) = f.metadata().map(|m| m.len()) {
+                let _ = f.seek(SeekFrom::Start(0));
+                m4a_de(&mut f, fin, 0, &mut out);
+            }
+            return out;
+        }
+    }
     if out.titulo.is_empty() && out.artista.is_empty() && out.album.is_empty() {
         let mut cola = [0u8; 128];
         if f.seek(SeekFrom::End(-128)).is_ok() && f.read_exact(&mut cola).is_ok() && &cola[..3] == b"TAG" {
@@ -274,6 +308,296 @@ pub fn datos_audio(ruta: &Path) -> DatosAudio {
         }
     }
     out
+}
+
+fn de_base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u8);
+    for b in s.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if b == b'=' {
+            break;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Bloque `PICTURE` de FLAC (también usado dentro de `METADATA_BLOCK_PICTURE` en Ogg y Opus).
+pub fn imagen_flac(b: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let tipo = be(b, 0, 4)? as u8;
+    let l_mime = be(b, 4, 4)?;
+    if b.get(8..8usize.checked_add(l_mime)?)? == b"-->" {
+        return None;
+    }
+    let i = 8usize.checked_add(l_mime)?;
+    let l_desc = be(b, i, 4)?;
+    let i = i.checked_add(4)?.checked_add(l_desc)?.checked_add(16)?;
+    let l_img = be(b, i, 4)?;
+    let img = b.get(i.checked_add(4)?..i.checked_add(4)?.checked_add(l_img)?)?;
+    (!img.is_empty()).then(|| (tipo, img.to_vec()))
+}
+
+/// Comentarios Vorbis (FLAC, Ogg Vorbis y Opus): pares `CLAVE=valor` en UTF-8.
+pub fn comentario_vorbis(b: &[u8], out: &mut DatosAudio, mejor_tipo: &mut u8) {
+    let Some(vendedor) = u32_en(b, 0).map(|n| n as usize) else { return };
+    let Some(mut i) = 4usize.checked_add(vendedor) else { return };
+    let Some(cuantos) = u32_en(b, i).map(|n| n as usize) else { return };
+    i += 4;
+    for _ in 0..cuantos {
+        let Some(tam) = u32_en(b, i).map(|n| n as usize) else { break };
+        let Some(fin) = i.checked_add(4).and_then(|p| p.checked_add(tam)) else { break };
+        let Some(campo) = b.get(i + 4..fin) else { break };
+        i = fin;
+        let Ok(s) = std::str::from_utf8(campo) else { continue };
+        let Some((k, v)) = s.split_once('=') else { continue };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("TITLE") && out.titulo.is_empty() {
+            out.titulo = v.to_string();
+        } else if k.eq_ignore_ascii_case("ARTIST") && out.artista.is_empty() {
+            out.artista = v.to_string();
+        } else if k.eq_ignore_ascii_case("ALBUM") && out.album.is_empty() {
+            out.album = v.to_string();
+        } else if k.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE")
+            && *mejor_tipo != 3
+            && let Some(crudo) = de_base64(v)
+            && let Some((tipo, img)) = imagen_flac(&crudo)
+            && (out.caratula.is_none() || tipo == 3)
+        {
+            *mejor_tipo = tipo;
+            out.caratula = Some(img);
+        }
+    }
+}
+
+fn flac_de(f: &mut std::fs::File, out: &mut DatosAudio) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut mejor = if out.caratula.is_some() { 3 } else { u8::MAX };
+    let mut cab = [0u8; 4];
+    while f.read_exact(&mut cab).is_ok() {
+        let (ultimo, tipo) = (cab[0] & 0x80 != 0, cab[0] & 0x7F);
+        if tipo == 127 {
+            break;
+        }
+        let Some(tam) = be(&cab, 1, 3) else { break };
+        if matches!(tipo, 4 | 6) && tam <= 16 << 20 {
+            let mut bloque = vec![0u8; tam];
+            if f.read_exact(&mut bloque).is_err() {
+                break;
+            }
+            if tipo == 4 {
+                comentario_vorbis(&bloque, out, &mut mejor);
+            } else if mejor != 3
+                && let Some((t, img)) = imagen_flac(&bloque)
+                && (out.caratula.is_none() || t == 3)
+            {
+                mejor = t;
+                out.caratula = Some(img);
+            }
+        } else if f.seek(SeekFrom::Current(tam as i64)).is_err() {
+            break;
+        }
+        if ultimo {
+            break;
+        }
+    }
+}
+
+fn ogg_de(f: &mut std::fs::File, out: &mut DatosAudio) {
+    use std::io::Read;
+    let mut paquete = Vec::new();
+    let mut completos = 0u8;
+    let mut mejor = u8::MAX;
+    for _ in 0..4096 {
+        let mut cab = [0u8; 27];
+        if f.read_exact(&mut cab).is_err() || &cab[..4] != b"OggS" {
+            break;
+        }
+        let mut segs = vec![0u8; cab[26] as usize];
+        if f.read_exact(&mut segs).is_err() {
+            break;
+        }
+        let total: usize = segs.iter().map(|&s| s as usize).sum();
+        let mut datos = vec![0u8; total];
+        if f.read_exact(&mut datos).is_err() {
+            break;
+        }
+        let mut pos = 0;
+        for s in segs {
+            let n = s as usize;
+            if paquete.len() + n <= 16 << 20 {
+                paquete.extend_from_slice(&datos[pos..pos + n]);
+            }
+            pos += n;
+            if s < 255 {
+                completos += 1;
+                if let Some(cuerpo) = paquete.strip_prefix(b"\x03vorbis").or_else(|| paquete.strip_prefix(b"OpusTags")) {
+                    comentario_vorbis(cuerpo, out, &mut mejor);
+                    return;
+                }
+                paquete.clear();
+                if completos >= 2 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn wav_de(f: &mut std::fs::File, out: &mut DatosAudio) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cab = [0u8; 8];
+    while f.read_exact(&mut cab).is_ok() {
+        let tam = u32::from_le_bytes([cab[4], cab[5], cab[6], cab[7]]) as usize;
+        let paso = ((tam as i64) + 1) & !1;
+        if &cab[..4] == b"LIST" && (4..=1 << 20).contains(&tam) {
+            let mut b = vec![0u8; tam];
+            if f.read_exact(&mut b).is_err() {
+                break;
+            }
+            if tam % 2 == 1 {
+                let _ = f.seek(SeekFrom::Current(1));
+            }
+            if b.starts_with(b"INFO") {
+                let mut i = 4;
+                while let Some(sub) = b.get(i..i + 8) {
+                    let n = u32::from_le_bytes([sub[4], sub[5], sub[6], sub[7]]) as usize;
+                    let Some(val) = b.get(i + 8..i.checked_add(8).and_then(|p| p.checked_add(n)).unwrap_or(usize::MAX)) else { break };
+                    let texto = texto_de(val).trim_matches(['\0', ' ']).trim().to_string();
+                    if !texto.is_empty() {
+                        match &sub[..4] {
+                            b"INAM" if out.titulo.is_empty() => out.titulo = texto,
+                            b"IART" if out.artista.is_empty() => out.artista = texto,
+                            b"IPRD" if out.album.is_empty() => out.album = texto,
+                            _ => {}
+                        }
+                    }
+                    i += 8 + ((n + 1) & !1);
+                }
+            }
+        } else if cab[..4].eq_ignore_ascii_case(b"id3 ") && tam <= 16 << 20 {
+            let mut b = vec![0u8; tam];
+            if f.read_exact(&mut b).is_err() {
+                break;
+            }
+            if tam % 2 == 1 {
+                let _ = f.seek(SeekFrom::Current(1));
+            }
+            if let Some(id3) = id3v2(&b) {
+                if out.titulo.is_empty() {
+                    out.titulo = id3.titulo;
+                }
+                if out.artista.is_empty() {
+                    out.artista = id3.artista;
+                }
+                if out.album.is_empty() {
+                    out.album = id3.album;
+                }
+                if out.caratula.is_none() {
+                    out.caratula = id3.caratula;
+                }
+            }
+        } else if f.seek(SeekFrom::Current(paso)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Lee las cajas `moov > udta > meta > ilst` de un M4A, saltando `mdat` sin leer el audio.
+pub fn ilst_m4a(mut b: &[u8], out: &mut DatosAudio) {
+    while b.len() >= 8 {
+        let largo = be(b, 0, 4).unwrap_or(0);
+        if largo < 8 || largo > b.len() {
+            break;
+        }
+        let (id, mut dentro) = (&b[4..8], &b[8..largo]);
+        b = &b[largo..];
+        while dentro.len() >= 16 {
+            let dl = be(dentro, 0, 4).unwrap_or(0);
+            if dl < 16 || dl > dentro.len() {
+                break;
+            }
+            if &dentro[4..8] == b"data" {
+                let val = &dentro[16..dl];
+                let texto = || String::from_utf8_lossy(val).trim().to_string();
+                match id {
+                    b"\xA9nam" if out.titulo.is_empty() => out.titulo = texto(),
+                    b"\xA9ART" => out.artista = texto(),
+                    b"aART" if out.artista.is_empty() => out.artista = texto(),
+                    b"\xA9alb" if out.album.is_empty() => out.album = texto(),
+                    b"covr" if out.caratula.is_none() && !val.is_empty() => out.caratula = Some(val.to_vec()),
+                    _ => {}
+                }
+                break;
+            }
+            dentro = &dentro[dl..];
+        }
+    }
+}
+
+fn m4a_de(f: &mut std::fs::File, fin: u64, nivel: u8, out: &mut DatosAudio) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    while let Ok(pos) = f.stream_position() {
+        if pos + 8 > fin {
+            break;
+        }
+        let mut cab = [0u8; 8];
+        if f.read_exact(&mut cab).is_err() {
+            break;
+        }
+        let (cabeza, largo) = match u32::from_be_bytes([cab[0], cab[1], cab[2], cab[3]]) as u64 {
+            0 => (8u64, fin - pos),
+            1 => {
+                let mut ext = [0u8; 8];
+                if f.read_exact(&mut ext).is_err() {
+                    break;
+                }
+                (16u64, u64::from_be_bytes(ext))
+            }
+            n => (8u64, n),
+        };
+        let Some(fin_caja) = pos.checked_add(largo).filter(|&x| largo >= cabeza && x <= fin) else { break };
+        let cuerpo = largo - cabeza;
+        match &cab[4..8] {
+            b"moov" | b"udta" if nivel < 4 => {
+                if m4a_de(f, fin_caja, nivel + 1, out) {
+                    return true;
+                }
+            }
+            b"meta" if nivel < 4 && cuerpo >= 4 => {
+                if f.seek(SeekFrom::Current(4)).is_ok() && m4a_de(f, fin_caja, nivel + 1, out) {
+                    return true;
+                }
+            }
+            b"ilst" if cuerpo <= 16 << 20 => {
+                let mut b = vec![0u8; cuerpo as usize];
+                if f.read_exact(&mut b).is_ok() {
+                    ilst_m4a(&b, out);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if f.seek(SeekFrom::Start(fin_caja)).is_err() {
+            break;
+        }
+    }
+    false
 }
 
 /// Ancho y alto que declara un SVG: `width`/`height` en puntos o, si faltan, su `viewBox`.
@@ -564,5 +888,125 @@ mod tests {
         let d = datos_audio(&ruta);
         assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.album.as_str(), d.caratula), ("Pista", "Autor", "Obra", None));
         let _ = std::fs::remove_file(ruta);
+    }
+
+    #[test]
+    fn flac_opus_m4a_y_wav_leen_etiquetas_y_caratula() {
+        let dir = std::env::temp_dir().join(format!("rustyviewer-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bloque_pic = |img: &[u8]| {
+            let mut p = Vec::new();
+            p.extend(3u32.to_be_bytes());
+            p.extend(9u32.to_be_bytes());
+            p.extend_from_slice(b"image/png");
+            p.extend(0u32.to_be_bytes());
+            p.extend([0u8; 16]);
+            p.extend((img.len() as u32).to_be_bytes());
+            p.extend_from_slice(img);
+            p
+        };
+        let vorbis = |campos: &[&str]| {
+            let mut v = 0u32.to_le_bytes().to_vec();
+            v.extend((campos.len() as u32).to_le_bytes());
+            for c in campos {
+                v.extend((c.len() as u32).to_le_bytes());
+                v.extend_from_slice(c.as_bytes());
+            }
+            v
+        };
+        let pic = bloque_pic(b"PNGDATA");
+        for k in 0..pic.len() {
+            let _ = imagen_flac(&pic[..k]);
+        }
+
+        // 1) FLAC: STREAMINFO saltado + VORBIS_COMMENT + PICTURE final.
+        let vc = vorbis(&["TITLE=Tema FLAC", "artist=Banda", "Album=Directo"]);
+        let mut flac = b"fLaC".to_vec();
+        flac.extend([0, 0, 0, 4, 1, 2, 3, 4]);
+        flac.extend([4, (vc.len() >> 16) as u8, (vc.len() >> 8) as u8, vc.len() as u8]);
+        flac.extend_from_slice(&vc);
+        flac.extend([0x86, (pic.len() >> 16) as u8, (pic.len() >> 8) as u8, pic.len() as u8]);
+        flac.extend_from_slice(&pic);
+        let r_flac = dir.join("a.flac");
+        std::fs::write(&r_flac, &flac).unwrap();
+        let d = datos_audio(&r_flac);
+        assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.album.as_str(), d.caratula.as_deref()), ("Tema FLAC", "Banda", "Directo", Some(&b"PNGDATA"[..])));
+
+        // 2) Opus en contenedor Ogg con METADATA_BLOCK_PICTURE en Base64.
+        const TABLA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for c in pic.chunks(3) {
+            let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+            b64.push(TABLA[((n >> 18) & 63) as usize] as char);
+            b64.push(TABLA[((n >> 12) & 63) as usize] as char);
+            if c.len() > 1 { b64.push(TABLA[((n >> 6) & 63) as usize] as char); } else { b64.push('='); }
+            if c.len() > 2 { b64.push(TABLA[(n & 63) as usize] as char); } else { b64.push('='); }
+        }
+        let pagina_ogg = |paq: &[u8]| {
+            let mut p = b"OggS".to_vec();
+            p.extend([0u8; 22]);
+            p.push(1);
+            p.push(paq.len() as u8);
+            p.extend_from_slice(paq);
+            p
+        };
+        let mut opus_tags = b"OpusTags".to_vec();
+        opus_tags.extend(vorbis(&["TITLE=Voz", "ARTIST=Locutor", &format!("METADATA_BLOCK_PICTURE={b64}")]));
+        let mut ogg = pagina_ogg(b"OpusHead\x01\x02");
+        ogg.extend(pagina_ogg(&opus_tags));
+        let r_opus = dir.join("b.opus");
+        std::fs::write(&r_opus, &ogg).unwrap();
+        let d = datos_audio(&r_opus);
+        assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.caratula.as_deref()), ("Voz", "Locutor", Some(&b"PNGDATA"[..])));
+
+        // 3) M4A: ftyp + mdat saltado + moov > udta > meta > ilst.
+        let caja = |id: &[u8; 4], cuerpo: &[u8]| {
+            let mut v = ((8 + cuerpo.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(id);
+            v.extend_from_slice(cuerpo);
+            v
+        };
+        let item = |id: &[u8; 4], tipo: u32, val: &[u8]| {
+            let mut d = tipo.to_be_bytes().to_vec();
+            d.extend([0u8; 4]);
+            d.extend_from_slice(val);
+            caja(id, &caja(b"data", &d))
+        };
+        let mut ilst = Vec::new();
+        ilst.extend(item(b"\xA9nam", 1, b"Pista M4A"));
+        ilst.extend(item(b"\xA9ART", 1, b"Solista"));
+        ilst.extend(item(b"\xA9alb", 1, b"LP"));
+        ilst.extend(item(b"covr", 13, b"JPGDATA"));
+        for k in 0..ilst.len() {
+            let _ = ilst_m4a(&ilst[..k], &mut DatosAudio::default());
+        }
+        let mut meta_c = vec![0u8; 4];
+        meta_c.extend(caja(b"ilst", &ilst));
+        let mut m4a = caja(b"ftyp", b"M4A \0\0\0\0");
+        m4a.extend(caja(b"mdat", &[0u8; 64]));
+        m4a.extend(caja(b"moov", &caja(b"udta", &caja(b"meta", &meta_c))));
+        let r_m4a = dir.join("c.m4a");
+        std::fs::write(&r_m4a, &m4a).unwrap();
+        let d = datos_audio(&r_m4a);
+        assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.album.as_str(), d.caratula.as_deref()), ("Pista M4A", "Solista", "LP", Some(&b"JPGDATA"[..])));
+
+        // 4) WAV: RIFF/WAVE con data saltado y LIST INFO.
+        let mut info = b"INFO".to_vec();
+        for (id, s) in [(b"INAM", "Muestra\0"), (b"IART", "Estudio\0"), (b"IPRD", "Sesion\0")] {
+            info.extend_from_slice(id);
+            info.extend((s.len() as u32).to_le_bytes());
+            info.extend_from_slice(s.as_bytes());
+            if s.len() % 2 == 1 { info.push(0); }
+        }
+        let mut wav = b"RIFF\0\0\0\0WAVEdata\x04\0\0\0\0\0\0\0LIST".to_vec();
+        wav.extend((info.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&info);
+        let r_wav = dir.join("d.wav");
+        std::fs::write(&r_wav, &wav).unwrap();
+        let d = datos_audio(&r_wav);
+        assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.album.as_str()), ("Muestra", "Estudio", "Sesion"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

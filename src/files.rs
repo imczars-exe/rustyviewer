@@ -11,7 +11,7 @@ pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bm
 /// De cámara: Windows los abre con su extensión gratuita de imágenes RAW.
 pub const RAW: &[&str] = &["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
 pub const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
-pub const AUDIOS: &[&str] = &["mp3"];
+pub const AUDIOS: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma"];
 
 pub fn extension(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
@@ -1127,7 +1127,10 @@ mod tests {
         ordenar(&mut v);
         assert_eq!(v[0], PathBuf::from("F2.png"));
         assert!(es_video(Path::new("a.MKV")) && !es_video(Path::new("a.ts")) && !es_video(Path::new("a.mp3")));
-        assert!(es_audio(Path::new("a.MP3")) && !es_audio(Path::new("a.mp4")));
+        for ext in ["MP3", "wav", "FLAC", "m4a", "aac", "ogg", "opus", "WMA"] {
+            assert!(es_audio(Path::new(&format!("a.{ext}"))));
+        }
+        assert!(!es_audio(Path::new("a.mp4")));
         let dir = std::env::temp_dir().join(format!("rustyviewer-listar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for n in ["b.mp3", "a.png", "c.txt"] {

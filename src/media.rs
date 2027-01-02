@@ -944,7 +944,7 @@ pub struct Video {
     pub motor: IMFMediaEngineEx,
     cuadro: Option<(ID3D11Texture2D, ID2D1Bitmap1, u32, u32)>,
     ultimo: i64,
-    /// Metadatos y carátula cuando el archivo es solo de sonido (MP3).
+    /// Metadatos y carátula cuando el archivo es solo de sonido.
     pub audio: Option<Audio>,
     /// Distingue los avisos de este video de los del anterior.
     pub serie: isize,
@@ -954,8 +954,13 @@ impl Video {
     pub fn abrir(gfx: &Gfx, ventana: HWND, ruta: &Path, serie: isize, volumen: f64, silencio: bool) -> Result<Self> {
         let solo_audio = files::es_audio(ruta);
         let audio = solo_audio.then(|| {
-            let d = crate::extras::datos_audio(ruta);
-            let caratula = d.caratula.as_deref().and_then(|b| imagen_memoria(b, 1024));
+            let mut d = crate::extras::datos_audio(ruta);
+            if d.titulo.is_empty() && d.artista.is_empty() && d.album.is_empty() {
+                [d.titulo, d.artista, d.album] = crate::acciones::audio_windows(ruta);
+            }
+            let caratula = d.caratula.as_deref().and_then(|b| imagen_memoria(b, 1024)).or_else(|| {
+                (files::extension(ruta) == "wma").then(|| fabrica().ok()).flatten().and_then(|w| unsafe { miniatura_tamano(&w, ruta, 512).ok() })
+            });
             Audio { titulo: d.titulo, artista: d.artista, album: d.album, caratula, bmp: None }
         });
         iniciar_mf();
@@ -1095,15 +1100,20 @@ impl Drop for Video {
 pub const WM_MINIATURA: u32 = 0x8002;
 pub type Miniatura = (PathBuf, u32, u32, Vec<u8>);
 
-/// Pide al Explorador la miniatura (usa su misma caché, sirve para fotos y videos).
+/// Pide al Explorador la miniatura (usa su misma caché, sirve para fotos, videos y audio con portada).
 unsafe fn miniatura(wic: &IWICImagingFactory, ruta: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    unsafe { miniatura_tamano(wic, ruta, 256) }
+}
+
+unsafe fn miniatura_tamano(wic: &IWICImagingFactory, ruta: &Path, tope: u32) -> Result<(u32, u32, Vec<u8>)> {
     // SAFETY: objetos locales; el HBITMAP se libera siempre.
     unsafe {
+        let lado = tope.min(512) as i32;
         let elemento: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(ruta), None)?;
-        let hbm = elemento.GetImage(SIZE { cx: 96, cy: 96 }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
+        let hbm = elemento.GetImage(SIZE { cx: lado, cy: lado }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
         let r = wic
             .CreateBitmapFromHBITMAP(hbm, HPALETTE::default(), WICBitmapIgnoreAlpha)
-            .and_then(|b| pixeles(wic, &b.cast()?, 256));
+            .and_then(|b| pixeles(wic, &b.cast()?, tope));
         let _ = DeleteObject(hbm.into());
         r
     }

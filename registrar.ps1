@@ -4,7 +4,7 @@
 param([string]$Exe = "$PSScriptRoot\target\release\rustyviewer.exe", [switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $id = 'rustyviewer.media'
-$extensiones = '.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.heic', '.heif', '.tif', '.tiff', '.ico', '.mp4', '.mkv', '.mov', '.avi', '.webm', '.mp3'
+$extensiones = '.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.heic', '.heif', '.tif', '.tiff', '.ico', '.mp4', '.mkv', '.mov', '.avi', '.webm', '.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.wma'
 $clases = 'HKCU:\Software\Classes'
 
 function Set-Valor($clave, $nombre, $valor) {

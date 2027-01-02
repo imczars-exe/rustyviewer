@@ -42,18 +42,18 @@ Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer
 
 ## Features
 
-- **Formats:** JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW, MP4, MKV, MOV, AVI, WebM and MP3, animations included.
+- **Formats:** JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, PSD, SVG, camera RAW, MP4, MKV, MOV, AVI, WebM, MP3, WAV, FLAC, M4A, AAC, Ogg, Opus and WMA, animations included.
 - **Browsing:** folder list with thumbnails, clickable path and back/forward like File Explorer.
 - **Viewing:** smooth zoom with fit, fill and actual-size shortcuts, and a full screen mode with window buttons in the corner.
 - **Quick edits:** crop, rotate and flip.
 - **Convert:** change format and size, for one photo or the whole folder.
 - **Tools:** compare two photos side by side, pick a color, camera info, paste and print.
-- **Video and MP3:** frame by frame, save a frame, cover art, subtitles/lyrics, speed and repeat.
+- **Video and audio:** frame by frame, save a frame, cover art, subtitles/lyrics, speed and repeat.
 - **Files:** rename, delete with undo, sort by name, date or size, set as default viewer.
 - **Look and language:** follows rustyfiles' theme; English, Spanish or Korean.
 - **A single exe**, with no runtime to install.
 
-<sub>RAW, HEIC, WebP and AVIF may need Microsoft's free extensions. SVG is drawn without text or style sheets, and PSD shows the flattened image.</sub>
+<sub>RAW, HEIC, WebP, AVIF, Ogg and Opus may need Microsoft's free extensions. SVG is drawn without text or style sheets, and PSD shows the flattened image.</sub>
 
 <p align="center">
   <img src="assets/readme/compare.png" width="80%" alt="Comparing two photos side by side">
@@ -69,7 +69,7 @@ Press <kbd>F1</kbd> in the viewer to see this list; <kbd>Right click</kbd> opens
 
 <table>
 <tr><th colspan="2" align="left">Browse and view</th><td width="48"></td><th colspan="2" align="left">Files</th></tr>
-<tr><td nowrap><kbd>←</kbd>&nbsp;&nbsp;<kbd>→</kbd></td><td nowrap>Previous / next file (video/MP3: 5 s)</td><td width="48"></td><td nowrap><kbd>F2</kbd></td><td nowrap>Rename</td></tr>
+<tr><td nowrap><kbd>←</kbd>&nbsp;&nbsp;<kbd>→</kbd></td><td nowrap>Previous / next file (video/audio: 5 s)</td><td width="48"></td><td nowrap><kbd>F2</kbd></td><td nowrap>Rename</td></tr>
 <tr><td nowrap><kbd>Wheel</kbd>&nbsp;&nbsp;<kbd>+</kbd>&nbsp;&nbsp;<kbd>−</kbd></td><td nowrap>Zoom</td><td width="48"></td><td nowrap><kbd>Del</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>Z</kbd></td><td nowrap>Recycle Bin / undo</td></tr>
 <tr><td nowrap><kbd>0</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>1</kbd></td><td nowrap>Fit / actual size</td><td width="48"></td><td nowrap><kbd>Ctrl</kbd> + <kbd>C</kbd>&nbsp;&nbsp;<kbd>Ctrl</kbd> + <kbd>V</kbd></td><td nowrap>Copy / paste</td></tr>
 <tr><td nowrap><kbd>F</kbd></td><td nowrap>Full screen</td><td width="48"></td><td nowrap><kbd>C</kbd>&nbsp;&nbsp;<kbd>Enter</kbd></td><td nowrap>Crop / save the copy</td></tr>
