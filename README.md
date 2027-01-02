@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/icono.png" width="112" alt="rustyviewer icon">
+  <img src="assets/readme/banner.png" alt="rustyviewer: a small, fast photo and video viewer for Windows">
 </p>
-
-<h1 align="center">rustyviewer</h1>
 
 <p align="center">
   <b>⚡ Opens photos up to 4× faster than Windows Photos.</b><br>
