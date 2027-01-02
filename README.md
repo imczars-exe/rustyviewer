@@ -38,6 +38,8 @@
 
 Get the zip from the [latest release](https://github.com/imczars-exe/rustyviewer/releases/latest), unzip it and run `rustyviewer.exe`, or install it from the add-on store inside rustyfiles.
 
+**ARM64:** tested through Windows emulation, opening images, and it works. It will be checked more thoroughly in the future, with native support in mind.
+
 `rustyviewer --uninstall` removes its registry entries and its data folder (`%APPDATA%\rustyviewer`).
 
 ## Features
