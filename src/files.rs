@@ -11,6 +11,7 @@ pub const IMAGENES: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bm
 /// De cámara: Windows los abre con su extensión gratuita de imágenes RAW.
 pub const RAW: &[&str] = &["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
 pub const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
+pub const AUDIOS: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma"];
 
 pub fn extension(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
@@ -18,6 +19,10 @@ pub fn extension(p: &Path) -> String {
 
 pub fn es_video(p: &Path) -> bool {
     VIDEOS.contains(&extension(p).as_str())
+}
+
+pub fn es_audio(p: &Path) -> bool {
+    AUDIOS.contains(&extension(p).as_str())
 }
 
 pub fn nombre(p: &Path) -> String {
@@ -227,7 +232,7 @@ pub fn listar(dir: &Path, orden: Orden) -> (Vec<PathBuf>, Vec<PathBuf>) {
             if !nombre(&p).starts_with(['.', '$']) {
                 carpetas.push(p);
             }
-        } else if IMAGENES.contains(&extension(&p).as_str()) || es_video(&p) {
+        } else if IMAGENES.contains(&extension(&p).as_str()) || es_video(&p) || es_audio(&p) {
             if orden != Orden::Nombre
                 && let Ok(m) = e.metadata()
             {
@@ -355,6 +360,9 @@ pub struct Textos {
     pub camara: &'static str,
     pub tomada: &'static str,
     pub exposicion: &'static str,
+    pub titulo: &'static str,
+    pub artista: &'static str,
+    pub album: &'static str,
 }
 
 pub const INGLES: Textos = Textos {
@@ -414,6 +422,9 @@ pub const INGLES: Textos = Textos {
     camara: "Camera",
     tomada: "Taken",
     exposicion: "Exposure",
+    titulo: "Title",
+    artista: "Artist",
+    album: "Album",
     cuadro: "frame",
     guardar_cuadro: "Save frame",
     guardar_como: "Save as…",
@@ -510,6 +521,9 @@ pub const ESPANOL: Textos = Textos {
     camara: "Cámara",
     tomada: "Tomada",
     exposicion: "Exposición",
+    titulo: "Título",
+    artista: "Artista",
+    album: "Álbum",
     cuadro: "cuadro",
     guardar_cuadro: "Guardar cuadro",
     guardar_como: "Guardar como…",
@@ -606,6 +620,9 @@ pub const COREANO: Textos = Textos {
     camara: "카메라",
     tomada: "촬영한 날짜",
     exposicion: "노출",
+    titulo: "제목",
+    artista: "아티스트",
+    album: "앨범",
     cuadro: "프레임",
     guardar_cuadro: "프레임 저장",
     guardar_como: "다른 이름으로 저장…",
@@ -1109,7 +1126,20 @@ mod tests {
         let mut v = vec![PathBuf::from("f10.png"), PathBuf::from("F2.png")];
         ordenar(&mut v);
         assert_eq!(v[0], PathBuf::from("F2.png"));
-        assert!(es_video(Path::new("a.MKV")) && !es_video(Path::new("a.ts")));
+        assert!(es_video(Path::new("a.MKV")) && !es_video(Path::new("a.ts")) && !es_video(Path::new("a.mp3")));
+        for ext in ["MP3", "wav", "FLAC", "m4a", "aac", "ogg", "opus", "WMA"] {
+            assert!(es_audio(Path::new(&format!("a.{ext}"))));
+        }
+        assert!(!es_audio(Path::new("a.mp4")));
+        let dir = std::env::temp_dir().join(format!("rustyviewer-listar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["b.mp3", "a.png", "c.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let (_, archivos) = listar(&dir, Orden::Nombre);
+        assert_eq!(archivos, vec![dir.join("a.png"), dir.join("b.mp3")]);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!((INGLES.artista, ESPANOL.artista, COREANO.artista), ("Artist", "Artista", "아티스트"));
         assert_eq!((reloj(75.0), reloj(3661.0), reloj(f64::NAN)), ("01:15".into(), "1:01:01".into(), "00:00".into()));
         let a = Aspecto::de_json(r##"{"version":1,"theme":"light","colors":{"content":"#00000000","window":"#FFFFFF66","text":"#000000"}}"##).unwrap();
         assert_eq!((a.fondo, a.texto), ([1.0; 3], [0.0; 3]));

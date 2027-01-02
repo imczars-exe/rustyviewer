@@ -193,6 +193,10 @@ impl App {
         }
     }
 
+    pub fn es_audio(&self) -> bool {
+        matches!(&self.contenido, Contenido::Video(v) if v.es_audio())
+    }
+
     /// Solo fotos fijas. El recorte y el fondo de pantalla vuelven a leer el archivo con Windows,
     /// que de serie no abre JPEG XL.
     pub fn puede_recortar(&self) -> bool {
@@ -223,6 +227,9 @@ impl App {
 
     /// `H` voltea de lado a lado; `V`, de arriba abajo (lo mismo más media vuelta).
     fn voltear(&mut self, vertical: bool) {
+        if self.es_audio() {
+            return;
+        }
         self.espejo = !self.espejo;
         if vertical {
             self.giro = (self.giro + 180.0) % 360.0;
@@ -256,7 +263,7 @@ impl App {
 
     /// `D`: la foto abierta y, a su lado, la siguiente, con el mismo zoom. Otra vez, se quita.
     fn alternar_comparar(&mut self, gfx: &gfx::Gfx) {
-        if self.comparar.take().is_some() {
+        if self.comparar.take().is_some() || self.es_audio() {
             return;
         }
         (self.zoom, self.despl, self.desde) = (0.0, (0.0, 0.0), None);
@@ -272,6 +279,7 @@ impl App {
             let ruta = &self.archivos[(desde + i * paso).rem_euclid(total) as usize];
             if self.posicion() != self.archivos.iter().position(|p| p == ruta)
                 && !files::es_video(ruta)
+                && !files::es_audio(ruta)
                 && let Ok(foto) = media::cargar_ya(gfx, ruta)
             {
                 self.comparar = Some((ruta.clone(), foto));
@@ -312,6 +320,9 @@ impl App {
     }
 
     fn girar(&mut self) {
+        if self.es_audio() {
+            return;
+        }
         // Volteada, sumar giro la movería hacia el otro lado.
         self.giro = (self.giro + if self.espejo { 270.0 } else { 90.0 }) % 360.0;
         if self.recortando {
@@ -430,9 +441,11 @@ impl App {
         self.fecha = datos.map(|m| fecha(m.last_write_time())).unwrap_or_default();
         self.serie += 1;
         self.toma = None;
-        self.subtitulos = if files::es_video(&ruta) { extras::subtitulos_de(&ruta) } else { Vec::new() };
-        if files::es_video(&ruta) {
-            if gfx.acelerar() {
+        let video = files::es_video(&ruta);
+        let audio = files::es_audio(&ruta);
+        self.subtitulos = if video || audio { extras::subtitulos_de(&ruta) } else { Vec::new() };
+        if video || audio {
+            if video && gfx.acelerar() {
                 // Las miniaturas eran del dibujo anterior: se vuelven a pedir.
                 self.miniaturas.clear();
             }
@@ -461,14 +474,15 @@ impl App {
 
     /// Pide la foto abierta y sus vecinas, y la pone si ya está.
     fn cargar(&mut self, gfx: &mut gfx::Gfx) {
-        let Some(ruta) = self.archivo.clone().filter(|p| !files::es_video(p)) else { return };
+        let es_foto = |p: &Path| !files::es_video(p) && !files::es_audio(p);
+        let Some(ruta) = self.archivo.clone().filter(|p| es_foto(p)) else { return };
         let vecinas: Vec<PathBuf> = self
             .posicion()
             .into_iter()
             .flat_map(|i| [1, -1].map(|paso| files::vecino(i, paso, self.archivos.len())))
             .flatten()
             .filter_map(|j| self.archivos.get(j))
-            .filter(|p| **p != ruta && !files::es_video(p))
+            .filter(|p| **p != ruta && es_foto(p))
             .cloned()
             .collect();
         self.cargador.pedir(&ruta, &vecinas);
@@ -518,6 +532,9 @@ impl App {
 
     /// Cambia el zoom deslizándose desde donde se ve ahora.
     fn acercar(&mut self, zoom: f32, despl: (f32, f32)) {
+        if self.es_audio() {
+            return;
+        }
         let (z, d) = self.vista_zoom();
         (self.zoom, self.despl) = (zoom, despl);
         self.desde = Some((z, d, Instant::now()));
@@ -639,7 +656,7 @@ impl App {
     /// Un video o una animación detenida: lo que se ve se puede guardar como imagen.
     pub fn hay_cuadro(&self) -> bool {
         match &self.contenido {
-            Contenido::Video(_) => true,
+            Contenido::Video(v) => !v.es_audio(),
             Contenido::Foto(f) => f.animada() && self.pausada,
             _ => false,
         }
@@ -1006,7 +1023,7 @@ fn con_estado<T>(f: impl FnOnce(&mut Estado) -> T) -> Option<T> {
 /// Con video en marcha no hace falta: el siguiente cuadro redibuja todo, y una presentación
 /// de más ocupa un turno de pantalla y retrasa los cuadros (se ve como tirones).
 fn repintar_interfaz(h: HWND, app: &App) {
-    if !matches!(&app.contenido, Contenido::Video(v) if v.reproduciendo()) {
+    if !matches!(&app.contenido, Contenido::Video(v) if !v.es_audio() && v.reproduciendo()) {
         repintar(h);
     }
 }
@@ -1261,7 +1278,7 @@ unsafe fn guardar_recorte(h: HWND) {
 unsafe fn guardar_como(h: HWND) {
     let Some((origen, vista, fotos, t)) = con_estado(|e| {
         let a = &e.app;
-        let fotos: Vec<PathBuf> = a.archivos.iter().filter(|p| !files::es_video(p) && files::extension(p) != "svg").cloned().collect();
+        let fotos: Vec<PathBuf> = a.archivos.iter().filter(|p| !files::es_video(p) && !files::es_audio(p) && files::extension(p) != "svg").cloned().collect();
         Some((a.archivo.clone()?, a.postura(), fotos, a.textos()))
     })
     .flatten() else {
@@ -1738,7 +1755,8 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     let quieto = e.app.completa && !e.app.controles_visibles();
                     // Con el ratón parado sobre un icono sale su nombre.
                     let parado = (0.4..1.0).contains(&e.app.movido.elapsed().as_secs_f32());
-                    if e.app.mirar_aspecto() || quieto || parado {
+                    let sonando = matches!(&e.app.contenido, Contenido::Video(v) if v.es_audio() && v.reproduciendo());
+                    if e.app.mirar_aspecto() || quieto || parado || sonando {
                         repintar(h);
                     }
                     // Con el ratón quieto no llega WM_SETCURSOR: el cursor se oculta desde aquí.
@@ -1814,6 +1832,9 @@ unsafe extern "system" fn ventana(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                     // Lo subido era del dibujo anterior.
                     e.app.miniaturas.clear();
+                    if let Contenido::Video(v) = &mut e.app.contenido {
+                        v.soltar_grafica();
+                    }
                     if matches!(e.app.contenido, Contenido::Foto(_)) {
                         e.app.serie += 1;
                         e.app.cuadro = 0;
@@ -1880,7 +1901,7 @@ unsafe fn bucle(h: HWND) {
     unsafe {
         loop {
             let en_marcha = con_estado(|e| match &mut e.app.contenido {
-                Contenido::Video(v) if v.reproduciendo() => {
+                Contenido::Video(v) if !v.es_audio() && v.reproduciendo() => {
                     true
                 }
                 _ => e.app.desde.is_some(),
@@ -1896,7 +1917,7 @@ unsafe fn bucle(h: HWND) {
                 // Un temporizador de pocos ms dura en realidad hasta 16: los cuadros llegaban a destiempo.
                 con_estado(|e| e.gfx.esperar_refresco());
                 let nuevo = con_estado(|e| match &mut e.app.contenido {
-                    Contenido::Video(v) if v.reproduciendo() => v.hay_cuadro_nuevo() || e.app.desde.is_some(),
+                    Contenido::Video(v) if !v.es_audio() && v.reproduciendo() => v.hay_cuadro_nuevo() || e.app.desde.is_some(),
                     _ => e.app.desde.is_some(),
                 });
                 if nuevo == Some(true) {

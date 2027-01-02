@@ -920,38 +920,96 @@ fn iniciar_mf() {
     });
 }
 
+/// Decodifica una imagen en memoria (la carátula incrustada en un MP3) a BGRA premultiplicado.
+fn imagen_memoria(datos: &[u8], maximo: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let wic = fabrica().ok()?;
+    // SAFETY: `SHCreateMemStream` copia los bytes; objetos WIC locales.
+    unsafe {
+        let flujo = SHCreateMemStream(Some(datos))?;
+        let dec = wic.CreateDecoderFromStream(&flujo, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let cuadro = principal(&dec).ok()?;
+        pixeles(&wic, &cuadro.cast().ok()?, maximo).ok()
+    }
+}
+
+pub struct Audio {
+    pub titulo: String,
+    pub artista: String,
+    pub album: String,
+    caratula: Option<(u32, u32, Vec<u8>)>,
+    bmp: Option<ID2D1Bitmap1>,
+}
+
 pub struct Video {
     pub motor: IMFMediaEngineEx,
     cuadro: Option<(ID3D11Texture2D, ID2D1Bitmap1, u32, u32)>,
     ultimo: i64,
+    /// Metadatos y carátula cuando el archivo es solo de sonido.
+    pub audio: Option<Audio>,
     /// Distingue los avisos de este video de los del anterior.
     pub serie: isize,
 }
 
 impl Video {
     pub fn abrir(gfx: &Gfx, ventana: HWND, ruta: &Path, serie: isize, volumen: f64, silencio: bool) -> Result<Self> {
+        let solo_audio = files::es_audio(ruta);
+        let audio = solo_audio.then(|| {
+            let mut d = crate::extras::datos_audio(ruta);
+            if d.titulo.is_empty() && d.artista.is_empty() && d.album.is_empty() {
+                [d.titulo, d.artista, d.album] = crate::acciones::audio_windows(ruta);
+            }
+            let caratula = d.caratula.as_deref().and_then(|b| imagen_memoria(b, 1024)).or_else(|| {
+                (files::extension(ruta) == "wma").then(|| fabrica().ok()).flatten().and_then(|w| unsafe { miniatura_tamano(&w, ruta, 512).ok() })
+            });
+            Audio { titulo: d.titulo, artista: d.artista, album: d.album, caratula, bmp: None }
+        });
         iniciar_mf();
         // SAFETY: objetos COM locales.
         unsafe {
-            let (mut ficha, mut gestor) = (0, None);
-            MFCreateDXGIDeviceManager(&mut ficha, &mut gestor)?;
-            let gestor = gestor.ok_or_else(Error::empty)?;
-            gestor.ResetDevice(&gfx.d3d, ficha)?;
             let mut atributos = None;
-            MFCreateAttributes(&mut atributos, 3)?;
+            MFCreateAttributes(&mut atributos, if solo_audio { 1 } else { 3 })?;
             let atributos = atributos.ok_or_else(Error::empty)?;
             let aviso: IMFMediaEngineNotify = Aviso { ventana: ventana.0 as isize, serie }.into();
             atributos.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &aviso)?;
-            atributos.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gestor)?;
-            atributos.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            let marcas = if solo_audio {
+                MF_MEDIA_ENGINE_AUDIOONLY.0 as u32
+            } else {
+                let (mut ficha, mut gestor) = (0, None);
+                MFCreateDXGIDeviceManager(&mut ficha, &mut gestor)?;
+                let gestor = gestor.ok_or_else(Error::empty)?;
+                gestor.ResetDevice(&gfx.d3d, ficha)?;
+                atributos.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gestor)?;
+                atributos.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+                0
+            };
             let fabrica: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let motor: IMFMediaEngineEx = fabrica.CreateInstance(0, &atributos)?.cast()?;
+            let motor: IMFMediaEngineEx = fabrica.CreateInstance(marcas, &atributos)?.cast()?;
             motor.SetVolume(volumen)?;
             motor.SetMuted(silencio)?;
             motor.SetAutoPlay(true)?;
             motor.SetSource(&BSTR::from(ruta.to_string_lossy().as_ref()))?;
-            Ok(Self { motor, cuadro: None, ultimo: -1, serie })
+            Ok(Self { motor, cuadro: None, ultimo: -1, audio, serie })
         }
+    }
+
+    pub fn es_audio(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    /// Al pasar a la tarjeta gráfica hay que volver a subir la carátula en el nuevo contexto.
+    pub fn soltar_grafica(&mut self) {
+        if let Some(a) = &mut self.audio {
+            a.bmp = None;
+        }
+    }
+
+    pub fn caratula(&mut self, gfx: &Gfx) -> Option<(ID2D1Bitmap1, u32, u32)> {
+        let a = self.audio.as_mut()?;
+        let (w, h, bgra) = a.caratula.as_ref()?;
+        if a.bmp.is_none() {
+            a.bmp = gfx.bitmap(*w, *h, bgra).ok();
+        }
+        Some((a.bmp.clone()?, *w, *h))
     }
 
     pub fn reproduciendo(&self) -> bool {
@@ -970,6 +1028,9 @@ impl Video {
 
     /// Para y avanza o retrocede un cuadro.
     pub fn paso(&self, adelante: bool) {
+        if self.es_audio() {
+            return;
+        }
         // SAFETY: órdenes al motor.
         unsafe {
             let _ = self.motor.Pause();
@@ -1039,15 +1100,20 @@ impl Drop for Video {
 pub const WM_MINIATURA: u32 = 0x8002;
 pub type Miniatura = (PathBuf, u32, u32, Vec<u8>);
 
-/// Pide al Explorador la miniatura (usa su misma caché, sirve para fotos y videos).
+/// Pide al Explorador la miniatura (usa su misma caché, sirve para fotos, videos y audio con portada).
 unsafe fn miniatura(wic: &IWICImagingFactory, ruta: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    unsafe { miniatura_tamano(wic, ruta, 256) }
+}
+
+unsafe fn miniatura_tamano(wic: &IWICImagingFactory, ruta: &Path, tope: u32) -> Result<(u32, u32, Vec<u8>)> {
     // SAFETY: objetos locales; el HBITMAP se libera siempre.
     unsafe {
+        let lado = tope.min(512) as i32;
         let elemento: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(ruta), None)?;
-        let hbm = elemento.GetImage(SIZE { cx: 96, cy: 96 }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
+        let hbm = elemento.GetImage(SIZE { cx: lado, cy: lado }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
         let r = wic
             .CreateBitmapFromHBITMAP(hbm, HPALETTE::default(), WICBitmapIgnoreAlpha)
-            .and_then(|b| pixeles(wic, &b.cast()?, 256));
+            .and_then(|b| pixeles(wic, &b.cast()?, tope));
         let _ = DeleteObject(hbm.into());
         r
     }
@@ -1347,5 +1413,17 @@ mod tests {
         assert!(super::convertir(&dir.join("no.png"), &dir.join("x.jpg"), None, 0).is_err());
         assert!(!dir.join("x.jpg").exists() && !dir.join("x.jpg.tmp").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn la_caratula_del_mp3_se_decodifica_en_memoria() {
+        unsafe { _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let png = std::env::temp_dir().join(format!("rustyviewer-caratula-{}.png", std::process::id()));
+        super::guardar_pixeles(&png, 12, 8, &[180u8; 12 * 8 * 4]).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        let _ = std::fs::remove_file(&png);
+        let (w, h, bgra) = super::imagen_memoria(&bytes, 1024).unwrap();
+        assert_eq!((w, h, bgra.len()), (12, 8, 12 * 8 * 4));
+        assert!(super::imagen_memoria(b"no es imagen", 1024).is_none());
     }
 }

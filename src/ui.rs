@@ -24,6 +24,7 @@ const ALEJAR: char = '\u{E71F}';
 const AJUSTAR: char = '\u{E9A6}';
 const FOTO: char = '\u{EB9F}';
 const VIDEO: char = '\u{E714}';
+const AUDIO: char = '\u{E8D6}';
 const MINIMIZAR: char = '\u{E921}';
 const MAXIMIZAR: char = '\u{E922}';
 const RESTAURAR: char = '\u{E923}';
@@ -169,11 +170,17 @@ impl Lienzo<'_> {
     /// Lo que cambia cómo se ve (barra de abajo).
     fn de_vista(&self) -> Vec<(char, Zona)> {
         let completa = if self.app.completa { VENTANA } else { COMPLETA };
+        if self.app.es_audio() {
+            return vec![(completa, Zona::Completa)];
+        }
         vec![(ALEJAR, Zona::Alejar), (ACERCAR, Zona::Acercar), (AJUSTAR, Zona::Ajustar), (completa, Zona::Completa)]
     }
 
     /// Lo que actúa sobre el archivo (barra de arriba).
     fn de_archivo(&self) -> Vec<(char, Zona)> {
+        if self.app.es_audio() {
+            return Vec::new();
+        }
         let mut v = vec![(GIRAR, Zona::Girar)];
         if self.app.puede_recortar() {
             v.push((RECORTAR, Zona::Recortar));
@@ -517,7 +524,8 @@ impl Lienzo<'_> {
                 let fondo = if actual { a.elegido } else if encima { a.hover } else { a.barra };
                 self.g.esquinas(marco, self.px(5.0), fondo);
             } else {
-                self.icono(tx + tw / 2.0, ty + th / 2.0, if es_video(&ruta) { VIDEO } else { FOTO }, 16.0, a.acento);
+                let icono = if es_video(&ruta) { VIDEO } else if files::es_audio(&ruta) { AUDIO } else { FOTO };
+                self.icono(tx + tw / 2.0, ty + th / 2.0, icono, 16.0, a.acento);
             }
             self.texto(&nombre(&ruta), 14.0, rect(tx + tw + self.px(10.0), y, r.right - self.px(6.0), y + fila - self.px(2.0)), a.texto, Alinear::Izquierda);
         }
@@ -588,9 +596,16 @@ impl Lienzo<'_> {
         y += self.px(36.0);
         let Some(ruta) = self.app.archivo.clone() else { return };
         let (w, h) = self.app.medidas();
+        let (titulo, artista, album) = match &self.app.contenido {
+            Contenido::Video(v) => v.audio.as_ref().map(|a| (a.titulo.clone(), a.artista.clone(), a.album.clone())).unwrap_or_default(),
+            _ => Default::default(),
+        };
         let [camara, tomada, exposicion] = self.app.toma.get_or_insert_with(|| crate::acciones::toma(&ruta)).clone();
         let datos = [
             (t.nombre, nombre(&ruta)),
+            (t.titulo, titulo),
+            (t.artista, artista),
+            (t.album, album),
             (t.fecha, self.app.fecha.clone()),
             (t.medidas, if w > 0 { format!("{w} × {h}") } else { String::new() }),
             (t.peso, self.app.bytes.map(files::peso).unwrap_or_default()),
@@ -772,6 +787,7 @@ impl Lienzo<'_> {
         let a = self.app.aspecto.clone();
         let t = self.app.textos();
         let fija = self.app.puede_recortar();
+        let audio = self.app.es_audio();
         // `None` es una raya entre grupos.
         let mut filas = vec![
             Some((COMPARTIR, t.compartir, Opcion::Compartir)),
@@ -780,18 +796,19 @@ impl Lienzo<'_> {
             None,
             Some((ABRIR_CON, t.abrir_con, Opcion::AbrirCon)),
             Some((CARPETA, t.ubicacion, Opcion::Ubicacion)),
-            None,
-            Some((GIRAR, t.girar, Opcion::Girar)),
         ];
-        if matches!(self.app.contenido, Contenido::Foto(_)) {
-            filas.push(Some((VOLTEAR, t.voltear, Opcion::Voltear)));
-            filas.push(Some((GOTA, t.cuentagotas, Opcion::Cuentagotas)));
-        }
-        if self.app.se_exporta() {
-            filas.push(Some((GUARDAR_GIRO, t.guardar_como, Opcion::GuardarComo)));
-        }
-        if self.app.archivos.len() > 1 {
-            filas.push(Some((DOS, t.comparar, Opcion::Comparar)));
+        if !audio {
+            filas.extend([None, Some((GIRAR, t.girar, Opcion::Girar))]);
+            if matches!(self.app.contenido, Contenido::Foto(_)) {
+                filas.push(Some((VOLTEAR, t.voltear, Opcion::Voltear)));
+                filas.push(Some((GOTA, t.cuentagotas, Opcion::Cuentagotas)));
+            }
+            if self.app.se_exporta() {
+                filas.push(Some((GUARDAR_GIRO, t.guardar_como, Opcion::GuardarComo)));
+            }
+            if self.app.archivos.len() > 1 {
+                filas.push(Some((DOS, t.comparar, Opcion::Comparar)));
+            }
         }
         filas.push(None);
         if fija {
@@ -862,9 +879,74 @@ impl Lienzo<'_> {
         }
     }
 
+    /// Carátula (o icono musical) y metadatos de un archivo de sonido, centrados en `area`.
+    fn audio(&mut self, area: D2D_RECT_F) {
+        let Contenido::Video(v) = &mut self.app.contenido else { return };
+        let caratula = v.caratula(self.g);
+        let (mut titulo, artista, album) = v
+            .audio
+            .as_ref()
+            .map(|a| (a.titulo.clone(), a.artista.clone(), a.album.clone()))
+            .unwrap_or_default();
+        if titulo.is_empty() {
+            titulo = self
+                .app
+                .archivo
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        let sub = [artista.as_str(), album.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let a = self.app.aspecto.clone();
+        let (aw, ah) = ((area.right - area.left).max(1.0), (area.bottom - area.top).max(1.0));
+        let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
+        let h_titulo = if titulo.is_empty() { 0.0 } else { self.px(26.0) };
+        let h_sub = if sub.is_empty() { 0.0 } else { self.px(22.0) };
+        let sep = if h_titulo > 0.0 { self.px(18.0) } else { 0.0 };
+        let texto_total = sep + h_titulo + h_sub;
+        self.g.recortar(area);
+        let mut y_texto = if let Some((bmp, w, h)) = caratula {
+            let tope = (aw - self.px(48.0)).min(ah - texto_total - self.px(32.0)).min(self.px(340.0)).max(self.px(64.0));
+            let e = (tope / w.max(1) as f32).min(tope / h.max(1) as f32).min(2.0 * self.app.escala);
+            let (dw, dh) = (w as f32 * e, h as f32 * e);
+            let top = (cy - (dh + texto_total) / 2.0).max(area.top + self.px(8.0));
+            let marco = rect(cx - dw / 2.0, top, cx + dw / 2.0, top + dh);
+            self.g.imagen(&bmp, marco, 0.0, false, None, false);
+            let radio = self.px(12.0).min(dw.min(dh) / 4.0);
+            self.g.esquinas(marco, radio, a.fondo);
+            self.g.contorno(marco, radio, a.borde, 1.0);
+            marco.bottom + sep
+        } else {
+            let lado = (aw - self.px(48.0)).min(ah - texto_total - self.px(32.0)).min(self.px(164.0)).max(self.px(64.0));
+            let top = (cy - (lado + texto_total) / 2.0).max(area.top + self.px(8.0));
+            let marco = rect(cx - lado / 2.0, top, cx + lado / 2.0, top + lado);
+            self.panel(marco, self.px(24.0).min(lado / 4.0));
+            let medida = 52.0 * (lado / self.px(164.0)) * self.app.escala;
+            self.g.texto(&AUDIO.to_string(), ICONOS, medida, marco, a.acento, Alinear::Centro);
+            marco.bottom + sep
+        };
+        let (x0, x1) = (area.left + self.px(24.0), area.right - self.px(24.0));
+        if x1 > x0 {
+            if !titulo.is_empty() && y_texto + h_titulo <= area.bottom {
+                self.texto(&titulo, 16.0, rect(x0, y_texto, x1, y_texto + h_titulo), a.texto, Alinear::Centro);
+                y_texto += h_titulo;
+            }
+            if !sub.is_empty() && y_texto + h_sub <= area.bottom {
+                self.texto(&sub, 13.0, rect(x0, y_texto, x1, y_texto + h_sub), a.tenue, Alinear::Centro);
+            }
+        }
+        self.g.soltar_recorte();
+        self.subtitulo(area);
+    }
+
     /// La foto o el cuadro de video, ajustado a `area` con zoom, giro y desplazamiento.
     fn archivo(&mut self, area: D2D_RECT_F) {
         self.app.area_media = area;
+        if self.app.es_audio() {
+            self.audio(area);
+            return;
+        }
         let (bmp, giro_propio) = match &mut self.app.contenido {
             Contenido::Foto(f) => (f.cuadros.get(self.app.cuadro).map(|c| c.0.clone()), f.giro),
             Contenido::Video(v) => (v.cuadro(self.g), 0.0),

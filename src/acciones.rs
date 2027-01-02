@@ -146,6 +146,20 @@ pub fn imprimir(h: HWND, ruta: &Path) -> Result<()> {
 
 /// Cámara, fecha de la toma y exposición, ya en el formato de Windows. Vacío lo que no conste.
 pub fn toma(ruta: &Path) -> [String; 3] {
+    propiedades(ruta, [w!("System.Photo.CameraModel"), w!("System.Photo.DateTaken")], &[
+        w!("System.Photo.FNumber"),
+        w!("System.Photo.ExposureTime"),
+        w!("System.Photo.ISOSpeed"),
+        w!("System.Photo.FocalLength"),
+    ])
+}
+
+/// Título, intérprete y álbum que Windows lee de un archivo de sonido (sirve de respaldo para WMA y otros).
+pub fn audio_windows(ruta: &Path) -> [String; 3] {
+    propiedades(ruta, [w!("System.Title"), w!("System.Music.Artist")], &[w!("System.Music.AlbumTitle")])
+}
+
+fn propiedades(ruta: &Path, fijas: [PCWSTR; 2], ultima: &[PCWSTR]) -> [String; 3] {
     // SAFETY: objetos COM locales; las cadenas que devuelve Windows se liberan tras copiarlas.
     unsafe {
         let Ok(datos) = SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&HSTRING::from(ruta), None, GPS_DEFAULT) else { return Default::default() };
@@ -160,15 +174,8 @@ pub fn toma(ruta: &Path) -> [String; 3] {
             CoTaskMemFree(Some(p.0.cast()));
             texto.replace(['\u{200E}', '\u{200F}'], "")
         };
-        let camara = leer(w!("System.Photo.CameraModel"));
-        let tomada = leer(w!("System.Photo.DateTaken"));
-        let exposicion = [w!("System.Photo.FNumber"), w!("System.Photo.ExposureTime"), w!("System.Photo.ISOSpeed"), w!("System.Photo.FocalLength")]
-            .map(leer)
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        [camara, tomada, exposicion]
+        let tercera = ultima.iter().map(|&k| leer(k)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        [leer(fijas[0]), leer(fijas[1]), tercera]
     }
 }
 
@@ -206,7 +213,7 @@ fn registro(exe: &str) -> Vec<(String, String, String)> {
     poner(format!(r"{app}\shell\open\command"), "", &orden);
     poner(capacidades.into(), "ApplicationName", "rustyviewer");
     poner(capacidades.into(), "ApplicationDescription", "Photo and video viewer");
-    for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+    for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS).chain(crate::files::AUDIOS) {
         let e = format!(".{e}");
         poner(format!(r"{clases}\{e}\OpenWithProgids"), ID, "");
         poner(format!(r"{app}\SupportedTypes"), &e, "");
@@ -277,7 +284,7 @@ mod tests {
     fn el_registro_cubre_todos_los_formatos() {
         let v = super::registro(r"C:\x y\v.exe");
         assert!(v.iter().any(|(c, _, d)| c.ends_with(r"shell\open\command") && d == r#""C:\x y\v.exe" "%1""#));
-        for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+        for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS).chain(crate::files::AUDIOS) {
             assert!(v.iter().any(|(c, n, _)| c.ends_with("FileAssociations") && *n == format!(".{e}")));
         }
     }
