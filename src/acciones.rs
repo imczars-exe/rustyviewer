@@ -206,7 +206,7 @@ fn registro(exe: &str) -> Vec<(String, String, String)> {
     poner(format!(r"{app}\shell\open\command"), "", &orden);
     poner(capacidades.into(), "ApplicationName", "rustyviewer");
     poner(capacidades.into(), "ApplicationDescription", "Photo and video viewer");
-    for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+    for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS).chain(crate::files::AUDIOS) {
         let e = format!(".{e}");
         poner(format!(r"{clases}\{e}\OpenWithProgids"), ID, "");
         poner(format!(r"{app}\SupportedTypes"), &e, "");
@@ -277,7 +277,7 @@ mod tests {
     fn el_registro_cubre_todos_los_formatos() {
         let v = super::registro(r"C:\x y\v.exe");
         assert!(v.iter().any(|(c, _, d)| c.ends_with(r"shell\open\command") && d == r#""C:\x y\v.exe" "%1""#));
-        for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS) {
+        for e in crate::files::IMAGENES.iter().chain(crate::files::VIDEOS).chain(crate::files::AUDIOS) {
             assert!(v.iter().any(|(c, n, _)| c.ends_with("FileAssociations") && *n == format!(".{e}")));
         }
     }

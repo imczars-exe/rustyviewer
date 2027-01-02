@@ -74,9 +74,206 @@ pub fn subtitulos(bytes: &[u8]) -> Vec<Subtitulo> {
     todos
 }
 
-/// Los subtítulos que acompañan a un video: mismo nombre, `.srt` o `.vtt`.
-pub fn subtitulos_de(video: &Path) -> Vec<Subtitulo> {
-    ["srt", "vtt"].iter().find_map(|e| std::fs::read(video.with_extension(e)).ok()).map(|b| subtitulos(&b)).unwrap_or_default()
+/// Los subtítulos o letras que acompañan a un video o audio: mismo nombre, `.srt`, `.vtt` o `.lrc`.
+pub fn subtitulos_de(medio: &Path) -> Vec<Subtitulo> {
+    if let Some(b) = ["srt", "vtt"].iter().find_map(|e| std::fs::read(medio.with_extension(e)).ok()) {
+        return subtitulos(&b);
+    }
+    std::fs::read(medio.with_extension("lrc")).ok().map(|b| letras_lrc(&b)).unwrap_or_default()
+}
+
+/// Letras sincronizadas LRC: `[mm:ss.xx] verso`. Una línea vacía corta la anterior.
+pub fn letras_lrc(bytes: &[u8]) -> Vec<Subtitulo> {
+    let mut marcas = Vec::new();
+    for linea in texto_de(bytes).lines() {
+        let mut resto = linea.trim();
+        let mut tiempos = Vec::new();
+        while let Some(dentro) = resto.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            let Some((m, s)) = dentro.0.split_once(':') else { break };
+            let (Ok(m), Ok(s)) = (m.trim().parse::<u32>(), s.trim().replace(',', ".").parse::<f64>()) else { break };
+            if !(0.0..60.0).contains(&s) {
+                break;
+            }
+            tiempos.push(m as f64 * 60.0 + s);
+            resto = dentro.1;
+        }
+        let dicho = resto.trim();
+        for t in tiempos {
+            marcas.push((t, dicho.to_string()));
+        }
+    }
+    marcas.sort_by(|a, b| a.0.total_cmp(&b.0));
+    marcas
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, d))| !d.is_empty())
+        .filter_map(|(i, (de, d))| {
+            let a = marcas.get(i + 1).map_or(de + 6.0, |m| m.0);
+            (a > *de).then(|| (*de, a, d.clone()))
+        })
+        .collect()
+}
+
+/// Metadatos y carátula incrustada de un archivo de audio (ID3v2 o ID3v1).
+#[derive(Default, Debug, PartialEq)]
+pub struct DatosAudio {
+    pub titulo: String,
+    pub artista: String,
+    pub album: String,
+    pub caratula: Option<Vec<u8>>,
+}
+
+fn sin_sinc(b: &[u8]) -> Option<usize> {
+    let &[a, b, c, d] = b else { return None };
+    ((a | b | c | d) < 128).then(|| ((a as usize) << 21) | ((b as usize) << 14) | ((c as usize) << 7) | d as usize)
+}
+
+fn quitar_sinc(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        v.push(b[i]);
+        i += if b[i] == 0xFF && b.get(i + 1) == Some(&0) { 2 } else { 1 };
+    }
+    v
+}
+
+fn texto_id3(datos: &[u8]) -> String {
+    let Some((&cod, r)) = datos.split_first() else { return String::new() };
+    let bruto = match cod {
+        0 => r.iter().map(|&c| c as char).collect::<String>(),
+        1 => {
+            let (le, r) = match r {
+                [0xFE, 0xFF, resto @ ..] => (false, resto),
+                [0xFF, 0xFE, resto @ ..] => (true, resto),
+                _ => (true, r),
+            };
+            let u: Vec<u16> = r.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+            String::from_utf16_lossy(&u)
+        }
+        2 => {
+            let u: Vec<u16> = r.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&u)
+        }
+        3 => String::from_utf8_lossy(r).into_owned(),
+        _ => return String::new(),
+    };
+    bruto.split('\0').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn imagen_id3(datos: &[u8], v22: bool) -> Option<(u8, Vec<u8>)> {
+    let (&cod, mut r) = datos.split_first()?;
+    if v22 {
+        if r.get(..3)? == b"-->" {
+            return None;
+        }
+        r = r.get(3..)?;
+    } else {
+        let fin = r.iter().position(|&b| b == 0)?;
+        if &r[..fin] == b"-->" {
+            return None;
+        }
+        r = r.get(fin + 1..)?;
+    }
+    let (&tipo, r) = r.split_first()?;
+    let img = if matches!(cod, 1 | 2) {
+        let fin = r.chunks_exact(2).position(|c| c == [0, 0])?;
+        r.get((fin + 1) * 2..)?
+    } else {
+        let fin = r.iter().position(|&b| b == 0)?;
+        r.get(fin + 1..)?
+    };
+    (!img.is_empty()).then(|| (tipo, img.to_vec()))
+}
+
+/// Lee las etiquetas ID3v2 de `cabecera` (lo que empieza por `"ID3"`).
+pub fn id3v2(cabecera: &[u8]) -> Option<DatosAudio> {
+    let cab = cabecera.get(..10)?;
+    if &cab[..3] != b"ID3" || !matches!(cab[3], 2..=4) {
+        return None;
+    }
+    let (ver, marcas, largo) = (cab[3], cab[5], sin_sinc(&cab[6..10])?);
+    let crudo = cabecera.get(10..10 + largo.min(cabecera.len() - 10))?;
+    let desinc;
+    let mut cuerpo = if ver < 4 && marcas & 0x80 != 0 {
+        desinc = quitar_sinc(crudo);
+        desinc.as_slice()
+    } else {
+        crudo
+    };
+    if marcas & 0x40 != 0 {
+        let salto = if ver == 4 { sin_sinc(cuerpo.get(..4)?)? } else { 4usize.checked_add(be(cuerpo, 0, 4)?)? };
+        cuerpo = cuerpo.get(salto..)?;
+    }
+    let mut out = DatosAudio::default();
+    let mut mejor_tipo = u8::MAX;
+    let mut i = 0;
+    while cuerpo.get(i).is_some_and(|&b| b != 0) {
+        let (id, tam, f1, cabeza) = if ver == 2 {
+            let Some(tam) = be(cuerpo, i + 3, 3) else { break };
+            (cuerpo.get(i..i + 3)?, tam, 0u8, 6usize)
+        } else {
+            let Some(h) = cuerpo.get(i..i + 10) else { break };
+            let tam = if ver == 4 { sin_sinc(&h[4..8]).or_else(|| be(h, 4, 4)) } else { be(h, 4, 4) };
+            let Some(tam) = tam else { break };
+            (&h[..4], tam, h[9], 10usize)
+        };
+        let Some(mut marco) = cuerpo.get(i + cabeza..i.checked_add(cabeza)?.checked_add(tam)?) else { break };
+        i += cabeza + tam;
+        if (ver == 3 && f1 & 0xC0 != 0) || (ver == 4 && f1 & 0x0C != 0) {
+            continue;
+        }
+        let extra = usize::from((ver == 3 && f1 & 0x20 != 0) || (ver == 4 && f1 & 0x40 != 0))
+            + if ver == 4 && f1 & 0x01 != 0 { 4 } else { 0 };
+        let Some(resto) = marco.get(extra..) else { continue };
+        marco = resto;
+        let propio;
+        if ver == 4 && (marcas & 0x80 != 0 || f1 & 0x02 != 0) {
+            propio = quitar_sinc(marco);
+            marco = &propio;
+        }
+        match id {
+            b"TIT2" | b"TT2" if out.titulo.is_empty() => out.titulo = texto_id3(marco),
+            b"TPE1" | b"TP1" if out.artista.is_empty() => out.artista = texto_id3(marco),
+            b"TALB" | b"TAL" if out.album.is_empty() => out.album = texto_id3(marco),
+            b"APIC" | b"PIC" if mejor_tipo != 3 => {
+                if let Some((tipo, img)) = imagen_id3(marco, ver == 2)
+                    && (out.caratula.is_none() || tipo == 3)
+                {
+                    mejor_tipo = tipo;
+                    out.caratula = Some(img);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Lee solo las etiquetas ID3 del principio (y, si faltan, los 128 bytes finales de ID3v1), sin cargar el audio entero.
+pub fn datos_audio(ruta: &Path) -> DatosAudio {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(ruta) else { return DatosAudio::default() };
+    let mut cab = [0u8; 10];
+    let mut out = if f.read_exact(&mut cab).is_ok() && &cab[..3] == b"ID3" && let Some(largo) = sin_sinc(&cab[6..10]) {
+        let tope = largo.min(16 << 20);
+        let mut todo = Vec::with_capacity(10 + tope);
+        todo.extend_from_slice(&cab);
+        let _ = (&mut f).take(tope as u64).read_to_end(&mut todo);
+        id3v2(&todo).unwrap_or_default()
+    } else {
+        DatosAudio::default()
+    };
+    if out.titulo.is_empty() && out.artista.is_empty() && out.album.is_empty() {
+        let mut cola = [0u8; 128];
+        if f.seek(SeekFrom::End(-128)).is_ok() && f.read_exact(&mut cola).is_ok() && &cola[..3] == b"TAG" {
+            let campo = |r: &[u8]| texto_de(r).trim_matches(['\0', ' ']).trim().to_string();
+            out.titulo = campo(&cola[3..33]);
+            out.artista = campo(&cola[33..63]);
+            out.album = campo(&cola[63..93]);
+        }
+    }
+    out
 }
 
 /// Ancho y alto que declara un SVG: `width`/`height` en puntos o, si faltan, su `viewBox`.
@@ -307,5 +504,65 @@ mod tests {
         d.extend([0xFF, 10, 0xFF, 20, 0xFF, 30]);
         assert_eq!(psd(&d), Some((2, 1, vec![30, 20, 10, 255, 30, 20, 10, 255])));
         assert_eq!(psd(&d[..d.len() - 1]), None);
+    }
+
+    #[test]
+    fn lrc_da_tiempos_ordenados_y_corta_en_blanco() {
+        let lrc = b"[ar:Alguien]\n[00:10.00][00:30,50] Estribillo\n[00:15.00]\n[00:20.00] Verso\n";
+        assert_eq!(
+            letras_lrc(lrc),
+            vec![
+                (10.0, 15.0, "Estribillo".into()),
+                (20.0, 30.5, "Verso".into()),
+                (30.5, 36.5, "Estribillo".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn id3_lee_texto_y_caratula_y_aguanta_cortes() {
+        let marco = |id: &[u8; 4], cuerpo: &[u8]| {
+            let mut v = id.to_vec();
+            v.extend((cuerpo.len() as u32).to_be_bytes());
+            v.extend([0, 0]);
+            v.extend_from_slice(cuerpo);
+            v
+        };
+        let mut cuerpos = Vec::new();
+        // UTF-8 (3), UTF-16 con BOM (1) y Latin-1 (0).
+        cuerpos.extend(marco(b"TIT2", b"\x03Canci\xC3\xB3n\0"));
+        let mut utf16 = vec![1, 0xFF, 0xFE];
+        utf16.extend("Intérprete".encode_utf16().flat_map(u16::to_le_bytes));
+        cuerpos.extend(marco(b"TPE1", &utf16));
+        cuerpos.extend(marco(b"TALB", b"\x00Disco\0"));
+        // Dos imágenes: gana la portada (tipo 3) frente a otra anterior (tipo 0).
+        cuerpos.extend(marco(b"APIC", b"\x00image/png\0\x00otra\0AAA"));
+        cuerpos.extend(marco(b"APIC", b"\x03image/jpeg\0\x03portada\0\xFF\xD8\xFF\xD9"));
+        let n = cuerpos.len();
+        let sinc = [((n >> 21) & 127) as u8, ((n >> 14) & 127) as u8, ((n >> 7) & 127) as u8, (n & 127) as u8];
+        let mut tag = b"ID3\x03\x00\x00".to_vec();
+        tag.extend(sinc);
+        tag.extend(cuerpos);
+        let leido = id3v2(&tag).unwrap();
+        assert_eq!((leido.titulo.as_str(), leido.artista.as_str(), leido.album.as_str()), ("Canción", "Intérprete", "Disco"));
+        assert_eq!(leido.caratula.as_deref(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
+        // Cortado por cualquier byte, nunca revienta.
+        for k in 0..tag.len() {
+            let _ = id3v2(&tag[..k]);
+        }
+        // Si no hay ID3v2, cae a los 128 bytes de ID3v1 al final del MP3.
+        let ruta = std::env::temp_dir().join(format!("rustyviewer-id3v1-{}.mp3", std::process::id()));
+        let mut mp3 = vec![0xFF, 0xFB, 0x90, 0x64];
+        mp3.resize(417, 0);
+        let mut v1 = [0u8; 128];
+        v1[..3].copy_from_slice(b"TAG");
+        v1[3..8].copy_from_slice(b"Pista");
+        v1[33..38].copy_from_slice(b"Autor");
+        v1[63..68].copy_from_slice(b"Obra ");
+        mp3.extend(v1);
+        std::fs::write(&ruta, &mp3).unwrap();
+        let d = datos_audio(&ruta);
+        assert_eq!((d.titulo.as_str(), d.artista.as_str(), d.album.as_str(), d.caratula), ("Pista", "Autor", "Obra", None));
+        let _ = std::fs::remove_file(ruta);
     }
 }
